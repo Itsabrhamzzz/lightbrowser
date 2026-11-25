@@ -106,7 +106,7 @@ Tests pinning 1–4 are in Tasks 2–4 (pure helpers); 5 is the Windows CI job (
 **Files:** Modify `src/adblock.rs`
 
 **Interfaces:**
-- Produces: `pub fn content_blocker_json(off_sites: &[String]) -> String` — a JSON array: one `{"trigger":{"url-filter":F},"action":{"type":"block"}}` per `BLOCKED_HOSTS` entry with `F = "^https?://([^/]*\\.)?" + regex_escape(host) + "[:/]"`; one per `BLOCKED_PATHS` entry with `F = "^https?://([^/]*\\.)?" + regex_escape(host) + "(:[0-9]+)?" + regex_escape(path)`; then per off site `{"trigger":{"url-filter":".*","if-top-url":["^https?://([^/]*\\.)?"+regex_escape(site)+"[:/]"]},"action":{"type":"ignore-previous-rules"}}`. `fn regex_escape(s: &str) -> String` escapes `.` `*` `+` `?` `(` `)` `[` `]` `{` `}` `^` `$` `|` `\` `/`? — escape `.`,`*`,`+`,`?`,`(`,`)`,`[`,`]`,`{`,`}`,`^`,`$`,`|`,`\`.
+- Produces: `pub fn content_blocker_json(off_sites: &[String]) -> String` — a JSON array: one `{"trigger":{"url-filter":F},"action":{"type":"block"}}` per `BLOCKED_HOSTS` entry with `F = "^https?://([^/]*\\.)?" + regex_escape(host) + "[:/]"`; one per `BLOCKED_PATHS` entry with `F = "^https?://([^/]*\\.)?" + regex_escape(host) + "(:[0-9]+)?" + regex_escape(path)`; then per off site `{"trigger":{"url-filter":".*","if-top-url":["^https?://([^/]*\\.)?"+regex_escape(site)+"[:/]"]},"action":{"type":"ignore-previous-rules"}}`. `fn regex_escape(s: &str) -> String` prefixes each of `. * + ? ( ) [ ] { } ^ $ | \` with a backslash.
 
 - [ ] **Step 1: Write failing test** `content_blocker_rules`: parse with `serde_json`; assert array length == `BLOCKED_HOSTS.len() + BLOCKED_PATHS.len() + 1` for `off = ["example.com"]`; assert rule 0 url-filter == `"^https?://([^/]*\\.)?doubleclick\\.net[:/]"`; assert last rule action type == `"ignore-previous-rules"` with `if-top-url[0]` == `"^https?://([^/]*\\.)?example\\.com[:/]"` (Review Focus 4); with `off = []` length == hosts + paths.
 - [ ] **Step 2: Run** `.\build.ps1 test` — Expected: compile error.
@@ -169,6 +169,8 @@ Tests pinning 1–4 are in Tasks 2–4 (pure helpers); 5 is the Windows CI job (
 - `main()`: on Linux set `NativeOptions::event_loop_builder` to call winit's `EventLoopBuilderExtX11::with_x11()`.
 - Frame cadence on Linux: after `pump()`, `request_repaint_after(16 ms)` while any tab is loading or audible, else `request_repaint_after(250 ms)`.
 - Custom protocol + download handlers: on Linux register on the first tab's builder only (keep per-tab on Windows); route download events by URL to the right toast (unchanged behaviour). (Review Focus 2.)
+
+- `src/scripts/key.js`: capture the sender as `window.chrome?.webview` (WebView2) **or** `window.webkit?.messageHandlers?.ipc` (WebKitGTK — what wry's `window.ipc` uses on Linux), bound at injection; otherwise shortcuts and `pagedown` silently do nothing on Linux.
 
 - [ ] **Step 1: Implement** the module and wiring.
 - [ ] **Step 2: Run** `.\build.ps1 test` and `.\build.ps1 build` — Expected: Windows unchanged (pass / `Finished`, no warnings).
