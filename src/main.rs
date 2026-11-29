@@ -8,7 +8,7 @@ mod store;
 mod suggest;
 mod theme;
 mod url_input;
-mod wv2;
+mod platform;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -296,7 +296,7 @@ struct BrowserApp {
     key_script: String,
     ipc_token: Arc<str>,
     /// Sites with ad blocking turned off, shared with every tab's request filter.
-    adblock_off: wv2::AdblockOff,
+    adblock_off: platform::AdblockOff,
     /// Site icons by host, collected from tabs, for the bookmarks bar.
     favicons: std::collections::HashMap<String, TextureHandle>,
     /// Set when the dropdown panel was used this frame (so a chrome click doesn't also close it).
@@ -589,7 +589,7 @@ impl BrowserApp {
             .with_download_started_handler(|_url, path| {
                 // Save into Downloads without overwriting an existing file.
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into());
-                let dir = wv2::downloads_dir();
+                let dir = platform::downloads_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 *path = store::unique_path(&dir, &name);
                 true
@@ -622,11 +622,11 @@ impl BrowserApp {
             Ok(w) => w,
             Err(e) => return eprintln!("failed to create webview: {e}"),
         };
-        wv2::install_blocker(&webview, page_host, self.adblock_off.clone());
+        platform::install_blocker(&webview, page_host, self.adblock_off.clone());
         if !self.fullscreen {
             let page = self.page_rect(r.width(), r.height());
             let ppp = ctx.pixels_per_point();
-            wv2::round_corners(
+            platform::round_corners(
                 &webview,
                 (page.width() * ppp).round() as i32,
                 (page.height() * ppp).round() as i32,
@@ -634,19 +634,19 @@ impl BrowserApp {
             );
         }
         let s = send.clone();
-        wv2::on_history(&webview, move |b, f| s(Ev::History(id, b, f)));
+        platform::on_history(&webview, move |b, f| s(Ev::History(id, b, f)));
         let s = send.clone();
-        wv2::on_favicon(&webview, move |png| s(Ev::Favicon(id, png)));
+        platform::on_favicon(&webview, move |png| s(Ev::Favicon(id, png)));
         let s = send.clone();
-        wv2::on_zoom(&webview, move |z| s(Ev::Zoom(id, z)));
+        platform::on_zoom(&webview, move |z| s(Ev::Zoom(id, z)));
         let s = send.clone();
-        wv2::on_find(&webview, move |i, n| s(Ev::FindCount(id, i, n)));
+        platform::on_find(&webview, move |i, n| s(Ev::FindCount(id, i, n)));
         let s = send.clone();
-        wv2::on_audio(&webview, move |a, m| s(Ev::Audio(id, a, m)));
+        platform::on_audio(&webview, move |a, m| s(Ev::Audio(id, a, m)));
         let s = send.clone();
-        wv2::on_focus(&webview, move || s(Ev::Focus(id)));
+        platform::on_focus(&webview, move || s(Ev::Focus(id)));
         let s = send.clone();
-        wv2::on_fullscreen(&webview, move |on| s(Ev::Fullscreen(id, on)));
+        platform::on_fullscreen(&webview, move |on| s(Ev::Fullscreen(id, on)));
         if !self.ext_loaded {
             self.ext_loaded = true;
             extensions::load_all(&webview, self.ext_notify(ctx));
@@ -694,7 +694,7 @@ impl BrowserApp {
         if let Some(f) = self.find.take() {
             let _ = f; // find results belong to the previous tab
             for t in &self.tabs {
-                wv2::find_stop(&t.webview);
+                platform::find_stop(&t.webview);
             }
         }
     }
@@ -864,7 +864,7 @@ impl BrowserApp {
             }
             if self.find.take().is_some() {
                 for t in &self.tabs {
-                    wv2::find_stop(&t.webview);
+                    platform::find_stop(&t.webview);
                 }
             }
         }
@@ -1035,7 +1035,7 @@ impl BrowserApp {
                 let on = !self.tabs[i].pinned;
                 self.set_pinned(i, on);
             }
-            "mute" => wv2::set_muted(&self.tabs[i].webview, !self.tabs[i].muted),
+            "mute" => platform::set_muted(&self.tabs[i].webview, !self.tabs[i].muted),
             "split" => self.start_split(Some(i)),
             "splitnew" => {
                 self.select(i);
@@ -1135,7 +1135,7 @@ impl BrowserApp {
             _ => ZOOM_STEPS.iter().rev().copied().find(|&s| s < t.zoom - 0.001).unwrap_or(0.25),
         };
         t.zoom = z;
-        wv2::set_zoom(&t.webview, z);
+        platform::set_zoom(&t.webview, z);
     }
 
     fn focus_chrome(&self, ctx: &egui::Context, id: egui::Id) {
@@ -1157,18 +1157,18 @@ impl BrowserApp {
             }
             Action::Back => {
                 if let Some(wv) = self.active_wv() {
-                    wv2::go_back(wv);
+                    platform::go_back(wv);
                 }
             }
             Action::Forward => {
                 if let Some(wv) = self.active_wv() {
-                    wv2::go_forward(wv);
+                    platform::go_forward(wv);
                 }
             }
             Action::Fullscreen(on) => self.set_fullscreen(on, ctx),
             Action::Pip => {
                 if let Some(wv) = self.active_wv() {
-                    wv2::toggle_pip(wv);
+                    platform::toggle_pip(wv);
                 }
             }
             Action::Extensions => {
@@ -1201,7 +1201,7 @@ impl BrowserApp {
             }
             Action::Print => {
                 if let Some(wv) = self.active_wv() {
-                    wv2::print(wv);
+                    platform::print(wv);
                 }
             }
             Action::Find => {
@@ -1214,7 +1214,7 @@ impl BrowserApp {
             Action::Esc => {
                 if self.find.take().is_some() {
                     if let Some(wv) = self.active_wv() {
-                        wv2::find_stop(wv);
+                        platform::find_stop(wv);
                         let _ = wv.focus();
                     }
                 }
@@ -1341,10 +1341,10 @@ impl BrowserApp {
         let entry = arg.parse::<usize>().ok().and_then(|i| list.get(i).cloned().map(|e| (i, e)));
         match (verb, entry) {
             ("open", Some((_, e))) => {
-                let _ = std::process::Command::new("explorer").arg(&e.path).spawn();
+                platform::open_path(&e.path, false);
             }
             ("show", Some((_, e))) => {
-                let _ = std::process::Command::new("explorer").arg(format!("/select,{}", e.path.display())).spawn();
+                platform::open_path(&e.path, true);
             }
             ("remove", Some((i, _))) => {
                 list.remove(i);
@@ -1356,7 +1356,7 @@ impl BrowserApp {
                 self.refresh_internal_pages();
             }
             ("folder", _) => {
-                let _ = std::process::Command::new("explorer").arg(wv2::downloads_dir()).spawn();
+                platform::open_path(&platform::downloads_dir(), false);
             }
             _ => {}
         }
@@ -1633,7 +1633,7 @@ impl BrowserApp {
         let rect = self.panel_rect(ctx, p);
         let ppp = ctx.pixels_per_point();
         let _ = wv.set_bounds(Self::bounds(rect));
-        wv2::round_corners(wv, (rect.width() * ppp).round() as i32, (rect.height() * ppp).round() as i32, (12.0 * ppp).round() as i32);
+        platform::round_corners(wv, (rect.width() * ppp).round() as i32, (rect.height() * ppp).round() as i32, (12.0 * ppp).round() as i32);
     }
 
     fn resize_panel(&mut self, ctx: &egui::Context, w: f32, h: f32) {
@@ -1734,7 +1734,7 @@ impl BrowserApp {
         }
         if let Some(wv) = &self.panel {
             let _ = wv.set_visible(true);
-            wv2::bring_to_front(wv);
+            platform::bring_to_front(wv);
             if take_focus {
                 let _ = wv.focus();
             }
@@ -1877,7 +1877,7 @@ impl BrowserApp {
         match verb {
             "list" => self.ext_refresh(ctx),
             "folder" => {
-                let _ = std::process::Command::new("explorer").arg(extensions::dir()).spawn();
+                platform::open_path(&extensions::dir(), false);
             }
             "reload" => extensions::load_all(&self.tabs[0].webview, self.ext_notify(ctx)),
             "install" => match extensions::store_id(arg) {
@@ -2596,10 +2596,10 @@ impl BrowserApp {
                     if let Some(path) = &t.path {
                         ui.add_space(6.0);
                         if ui.link("Open").clicked() {
-                            let _ = std::process::Command::new("explorer").arg(path).spawn();
+                            platform::open_path(path, false);
                         }
                         if ui.link("Show in folder").clicked() {
-                            let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+                            platform::open_path(path, true);
                         }
                         if ui.link("All downloads").clicked() {
                             out.push(UiReq::Act(Action::Downloads));
@@ -2636,6 +2636,7 @@ impl eframe::App for BrowserApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        platform::pump();
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
 
@@ -2647,14 +2648,14 @@ impl eframe::App for BrowserApp {
         let pal = Palette::new(ctx.theme() == egui::Theme::Dark, theme::accent_or_default(&self.settings.accent));
         if self.tinted != Some(pal) {
             let rgb = |c: Color32| [c.r(), c.g(), c.b()];
-            wv2::tint_title_bar(frame, rgb(pal.bg), rgb(pal.text), pal.dark);
+            platform::tint_title_bar(frame, rgb(pal.bg), rgb(pal.text), pal.dark);
             self.tinted = Some(pal);
         }
 
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let ppp = ctx.pixels_per_point();
         self.frame_pad = if maximized && !self.fullscreen {
-            wv2::maximized_overhang((96.0 * ppp).round() as u32) as f32 / ppp
+            platform::maximized_overhang((96.0 * ppp).round() as u32) as f32 / ppp
         } else {
             0.0
         };
@@ -2744,7 +2745,7 @@ impl eframe::App for BrowserApp {
             for t in &self.tabs {
                 let rect = self.pane_of(t.id, page);
                 let _ = t.webview.set_bounds(Self::bounds(rect));
-                wv2::round_corners(&t.webview, (rect.width() * ppp).round() as i32, (rect.height() * ppp).round() as i32, radius);
+                platform::round_corners(&t.webview, (rect.width() * ppp).round() as i32, (rect.height() * ppp).round() as i32, radius);
             }
             ctx.request_repaint();
         }
@@ -2800,7 +2801,7 @@ impl eframe::App for BrowserApp {
                 UiReq::Tab(TabEvent::Detach(i, at)) => self.detach(&ctx, i, at),
                 UiReq::Tab(TabEvent::Mute(i)) => {
                     if let Some(t) = self.tabs.get(i) {
-                        wv2::set_muted(&t.webview, !t.muted);
+                        platform::set_muted(&t.webview, !t.muted);
                     }
                 }
                 UiReq::Tab(TabEvent::Menu(i, x)) => self.tab_menu(i, x),
@@ -2813,8 +2814,8 @@ impl eframe::App for BrowserApp {
                 UiReq::FindStart(term) => {
                     if let Some(wv) = self.active_wv() {
                         if term.is_empty() {
-                            wv2::find_stop(wv);
-                        } else if !wv2::find_start(wv, &term) {
+                            platform::find_stop(wv);
+                        } else if !platform::find_start(wv, &term) {
                             self.toast = Some(Toast {
                                 text: "Find in page needs a newer WebView2 runtime".into(),
                                 path: None,
@@ -2828,7 +2829,7 @@ impl eframe::App for BrowserApp {
                 }
                 UiReq::FindStep(fwd) => {
                     if let Some(wv) = self.active_wv() {
-                        wv2::find_step(wv, fwd);
+                        platform::find_step(wv, fwd);
                     }
                 }
                 UiReq::DismissToast => self.toast = None,
@@ -2888,6 +2889,7 @@ impl Launch {
 }
 
 fn main() -> eframe::Result {
+    platform::init();
     let launch = Launch::parse(std::env::args().skip(1));
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(launch.size.unwrap_or([1100.0, 750.0]))

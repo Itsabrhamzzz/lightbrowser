@@ -1,7 +1,37 @@
-//! Direct WebView2 calls that wry doesn't wrap: request blocking, PiP via DevTools, history state,
-//! favicons, zoom, find-in-page, and the Downloads folder.
+//! Windows: direct WebView2 calls that wry doesn't wrap (request blocking, PiP via DevTools, history
+//! state, favicons, zoom, find-in-page…), plus Windows shell helpers.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use super::Features;
+
+pub const FEATURES: Features = Features { extensions: true, pip: true, tear_off: true, drm: true };
+
+/// Called first thing in `main` (nothing to set up on Windows).
+pub fn init() {}
+
+/// Called every frame (WebView2 runs on our own message loop; nothing to pump).
+pub fn pump() {}
+
+/// Open a file with its default app, or show it selected in Explorer (`reveal`).
+pub fn open_path(path: &Path, reveal: bool) {
+    let mut cmd = std::process::Command::new("explorer");
+    if reveal {
+        cmd.arg(format!("/select,{}", path.display()));
+    } else {
+        cmd.arg(path);
+    }
+    let _ = cmd.spawn();
+}
+
+/// Open a web address in the system's default browser.
+pub fn open_external(url: &str) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    unsafe {
+        ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
+    }
+}
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
