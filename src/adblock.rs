@@ -40,11 +40,13 @@ const BLOCKED_PATHS: &[(&str, &str)] = &[
     ("google.com", "/adsense/"),
 ];
 
+#[cfg_attr(not(windows), allow(dead_code))] // only WebView2 filters requests one by one
 fn host_matches(host: &str, suffix: &str) -> bool {
     host == suffix || (host.len() > suffix.len() && host.ends_with(suffix) && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
 }
 
 /// True if a request to `uri` should be dropped.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_blocked(uri: &str) -> bool {
     let Ok(u) = url::Url::parse(uri) else { return false };
     if !matches!(u.scheme(), "http" | "https") {
@@ -60,6 +62,7 @@ pub fn is_blocked(uri: &str) -> bool {
 }
 
 /// Backslash-escape regex special characters (WebKit content-blocker filters are regexes).
+#[cfg_attr(windows, allow(dead_code))] // only the Linux engine uses content-blocker rules
 fn regex_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -73,6 +76,7 @@ fn regex_escape(s: &str) -> String {
 
 /// The same block list as WebKit content-blocker rules (used by WebKitGTK on Linux), plus one
 /// "ignore the blocks above" rule per site where the user turned ad blocking off.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn content_blocker_json(off_sites: &[String]) -> String {
     // Only real subdomain labels may precede the host (no `@`, `:`, `?`… tricks), then an
     // optional port.

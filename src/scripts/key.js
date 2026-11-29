@@ -3,12 +3,13 @@
 // Any page can call window.ipc.postMessage, so the browser only acts on shortcut messages that
 // carry a per-launch secret. The secret lives in this closure (pages can't read injected scripts),
 // and the real postMessage is captured before page scripts run, so a page that later replaces
-// window.chrome.webview.postMessage can't see what we send.
+// the engine's postMessage can't see what we send. The sender is WebView2's
+// window.chrome.webview, or WebKitGTK's message handler (what wry's window.ipc uses on Linux).
 (() => {
   const token = '__LB_TOKEN__';
   let raw;
   try {
-    const wv = window.chrome.webview;
+    const wv = window.chrome?.webview || window.webkit?.messageHandlers?.ipc;
     raw = wv.postMessage.bind(wv);
   } catch (_) {
     return;

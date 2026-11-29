@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex};
 use chrome::{Icon, TabEvent, TabView, BTN, TAB_H};
 use theme::Palette;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, Rect as ERect, Stroke, TextureHandle, Vec2};
+#[cfg(windows)]
 use wry::WebViewBuilderExtWindows;
-use wry::{dpi, NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
 /// Height of the two toolbar rows; a strip (find bar / download notice) can be added below.
 const CHROME_H: f32 = 92.0;
@@ -55,6 +56,7 @@ const KEY_SCRIPT: &str = include_str!("scripts/key.js");
 const AD_SCRIPT: &str = include_str!("scripts/ad.js");
 const STORE_SCRIPT: &str = include_str!("scripts/store.js");
 const PIP_SCRIPT: &str = include_str!("scripts/pip.js");
+const DRM_SCRIPT: &str = include_str!("scripts/drm.js");
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
 const ZOOM_STEPS: [f64; 17] = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
@@ -70,6 +72,8 @@ enum Action {
     Fullscreen(bool),
     Pip,
     Extensions,
+    /// The page asked for DRM, which this engine lacks (sent by drm.js, never a shortcut).
+    Drm,
     History,
     Downloads,
     BookmarksBar,
@@ -114,6 +118,7 @@ impl Action {
             "prev" => Self::PrevTab,
             "reopen" => Self::Reopen,
             "pagedown" => Self::PageDown,
+            "drm" => Self::Drm,
             _ => Self::GoTab(s.strip_prefix("tab:")?.parse().ok()?),
         })
     }
@@ -135,6 +140,8 @@ enum Ev {
     /// The tab's page entered / left fullscreen (WebView2's own event).
     Fullscreen(u64, bool),
     FindCount(u64, i32, i32),
+    /// The tab's page asked for DRM-protected video, which this engine can't play.
+    Drm(u64),
     NewTab(String),
     Act(Action),
     /// A download finished: (source URL, saved file, succeeded).
@@ -171,6 +178,8 @@ struct Tab {
     hidden_since: Option<std::time::Instant>,
     /// Suspended by us after being hidden a while (WebView2 resumes it when shown).
     suspended: bool,
+    /// The page we last offered to open in the default browser because it wanted DRM.
+    drm_offered: String,
 }
 
 /// A tab waiting to be opened (next frame, when the window frame is available).
@@ -237,6 +246,8 @@ struct OpenPanel {
 struct Toast {
     text: String,
     path: Option<PathBuf>,
+    /// A page the toast offers to open in the default browser.
+    open_url: Option<String>,
     until: f64,
 }
 
@@ -311,9 +322,13 @@ struct BrowserApp {
     bm_rename: Option<(usize, String, bool)>,
     /// key.js with this run's IPC secret filled in.
     key_script: String,
+    /// drm.js with this run's IPC secret filled in.
+    drm_script: String,
     ipc_token: Arc<str>,
     /// Sites with ad blocking turned off, shared with every tab's request filter.
     adblock_off: platform::AdblockOff,
+    /// Whether the `lb` protocol and download handlers are registered (WebKitGTK: once per context).
+    lb_registered: bool,
     /// Site icons by host, collected from tabs, for the bookmarks bar.
     favicons: std::collections::HashMap<String, TextureHandle>,
     /// Set when the dropdown panel was used this frame (so a chrome click doesn't also close it).
@@ -346,6 +361,22 @@ fn new_ipc_token() -> String {
 fn shortcut_from_ipc(body: &str, token: &str) -> Option<Action> {
     let rest = body.strip_prefix("k:")?.strip_prefix(token)?.strip_prefix(':')?;
     Action::from_ipc(rest)
+}
+
+/// Only web pages go to the default browser: the shell would run anything else (a `file:` .exe).
+fn opens_externally(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+/// A command from one of our own pages: `l:<token>:<command>`. The served pages carry the
+/// per-launch secret (see `sign_page`), which websites can't read.
+fn local_cmd_from_ipc<'a>(body: &'a str, token: &str) -> Option<&'a str> {
+    body.strip_prefix("l:")?.strip_prefix(token)?.strip_prefix(':')
+}
+
+/// Fill a page's `__LB_LOCAL__` placeholder with the JS string that prefixes its commands.
+fn sign_page(html: &str, token: &str) -> String {
+    html.replace("__LB_LOCAL__", &format!("'l:{token}:'"))
 }
 
 fn tab_mut(tabs: &mut [Tab], id: u64) -> Option<&mut Tab> {
@@ -396,7 +427,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 type History = Arc<Mutex<Vec<store::HistoryEntry>>>;
 
 /// Pages served on our local origin (see `local.rs`): the start page, extensions page, and a tiny JSON API.
-fn serve_local(path: &str, history: &History) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+fn serve_local(path: &str, history: &History, token: &str) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
     match path {
         "/api/downloads" => {
             // Newest first; `i` is the index the page sends back in commands.
@@ -446,7 +477,8 @@ fn serve_local(path: &str, history: &History) -> wry::http::Response<std::borrow
             };
             wry::http::Response::builder()
                 .header("Content-Type", "text/html; charset=utf-8")
-                .body(std::borrow::Cow::Borrowed(page.as_bytes()))
+                .header("Cache-Control", "no-store")
+                .body(std::borrow::Cow::Owned(sign_page(page, token).into_bytes()))
                 .expect("static response")
         }
     }
@@ -521,7 +553,9 @@ impl BrowserApp {
             bm_rename: None,
             favicons: Default::default(),
             adblock_off,
+            lb_registered: false,
             key_script: KEY_SCRIPT.replace("__LB_TOKEN__", &ipc_token),
+            drm_script: DRM_SCRIPT.replace("__LB_TOKEN__", &ipc_token),
             ipc_token: ipc_token.into(),
             panel_touched: false,
             puzzle_right: 0.0,
@@ -561,19 +595,12 @@ impl BrowserApp {
         ERect::from_min_max(egui::pos2(inset, top), egui::pos2((w - inset).max(inset + 1.0), (h - inset).max(top + 1.0)))
     }
 
-    fn bounds(page: ERect) -> Rect {
-        Rect {
-            position: dpi::LogicalPosition::new(page.left() as f64, page.top() as f64).into(),
-            size: dpi::LogicalSize::new(page.width() as f64, page.height() as f64).into(),
-        }
-    }
-
     fn open_tab(&mut self, frame: &eframe::Frame, ctx: &egui::Context, req: NewTab) {
         let url = req.url.as_str();
         let id = self.next_id;
         self.next_id += 1;
         let r = ctx.content_rect();
-        let bounds = Self::bounds(self.page_rect(r.width(), r.height()));
+        let bounds = platform::page_bounds(self.page_rect(r.width(), r.height()), ctx.pixels_per_point());
         let send = self.sender(ctx);
         let (s_nav, s_title, s_win, s_load, s_ipc, s_dl) =
             (send.clone(), send.clone(), send.clone(), send.clone(), send.clone(), send.clone());
@@ -581,18 +608,22 @@ impl BrowserApp {
         let page_host = Arc::new(Mutex::new(host_of(url)));
         let nav_host = page_host.clone();
         let token = self.ipc_token.clone();
-        let built = WebViewBuilder::new_with_web_context(&mut self.web_context)
-            .with_url(if req.lazy { "about:blank" } else { url })
+        let page_token = self.ipc_token.clone();
+        let first_load = if req.lazy { "about:blank" } else { url };
+        // WebKitGTK shares the `lb` protocol and download handlers across the whole context (a
+        // second registration fails), so there only the first webview registers them.
+        let register = cfg!(windows) || !self.lb_registered;
+        // WebKitGTK: a tab's first page loads once its ad-block rules are in (they compile
+        // asynchronously), and only after `on_favicon` has run (favicons can only be enabled
+        // before the context loads anything).
+        let defer_load = !cfg!(windows);
+        let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(bounds)
             .with_initialization_script(&self.key_script)
             .with_initialization_script(AD_SCRIPT)
-            .with_initialization_script_for_main_only(PIP_SCRIPT, false)
-            .with_initialization_script(STORE_SCRIPT)
             // A background tab mustn't take keyboard focus from the page being used.
             .with_focused(req.switch)
             .with_devtools(true)
-            .with_browser_extensions_enabled(true)
-            .with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history))
             .with_navigation_handler(move |u| {
                 *lock(&nav_host) = host_of(&u);
                 s_nav(Ev::Url(id, u));
@@ -607,29 +638,26 @@ impl BrowserApp {
                 PageLoadEvent::Started => s_load(Ev::Loading(id, true)),
                 PageLoadEvent::Finished => s_load(Ev::Loaded(id, url)),
             })
-            .with_download_started_handler(|_url, path| {
-                // Save into Downloads without overwriting an existing file.
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into());
-                let dir = platform::downloads_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                *path = store::unique_path(&dir, &name);
-                true
-            })
-            .with_download_completed_handler(move |url, path, ok| s_dl(Ev::Downloaded(url, path, ok)))
             .with_ipc_handler(move |req| {
                 let body = req.body();
                 let host = req.uri().host().unwrap_or("");
-                let ours = local::is_local_request(req.uri());
-                if let Some(cmd) = body.strip_prefix("ext:") {
-                    // Only our own pages may manage extensions; the Web Store may only request installs.
-                    if ours || (host == "chromewebstore.google.com" && cmd.starts_with("install:")) {
+                // Our pages: served from our origin *and* signed with the secret.
+                let local = local_cmd_from_ipc(body, &token).filter(|_| local::is_local_request(req.uri()));
+                if let Some(cmd) = local {
+                    if let Some(ext) = cmd.strip_prefix("ext:") {
+                        s_ipc(Ev::ExtCmd(ext.to_string()));
+                    } else if ["set:", "bm:", "hist:", "dl:"].iter().any(|p| cmd.starts_with(p)) {
+                        s_ipc(Ev::LocalCmd(cmd.to_string()));
+                    }
+                } else if let Some(cmd) = body.strip_prefix("ext:") {
+                    // The Web Store may only request installs.
+                    if host == "chromewebstore.google.com" && cmd.starts_with("install:") {
                         s_ipc(Ev::ExtCmd(cmd.to_string()));
                     }
-                } else if ["set:", "bm:", "hist:", "dl:"].iter().any(|p| body.starts_with(p)) {
-                    if ours {
-                        s_ipc(Ev::LocalCmd(body.clone()));
-                    }
                 } else if let Some(a) = shortcut_from_ipc(body, &token) {
+                    if a == Action::Drm {
+                        return s_ipc(Ev::Drm(id));
+                    }
                     if a == Action::PageDown {
                         // A click in this page also makes it the active side of a split (the focus
                         // event covers clicks inside iframes, which don't send this).
@@ -637,13 +665,42 @@ impl BrowserApp {
                     }
                     s_ipc(Ev::Act(a));
                 }
-            })
-            .build_as_child(frame);
+            });
+        if platform::FEATURES.pip {
+            builder = builder.with_initialization_script_for_main_only(PIP_SCRIPT, false);
+        }
+        if platform::FEATURES.extensions {
+            builder = builder.with_initialization_script(STORE_SCRIPT);
+        }
+        if !platform::FEATURES.drm {
+            builder = builder.with_initialization_script(&self.drm_script);
+        }
+        if !defer_load {
+            builder = builder.with_url(first_load);
+        }
+        #[cfg(windows)]
+        {
+            builder = builder.with_browser_extensions_enabled(true);
+        }
+        if register {
+            builder = builder
+                .with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history, &page_token))
+                .with_download_started_handler(|_url, path| {
+                    // Save into Downloads without overwriting an existing file.
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into());
+                    let dir = platform::downloads_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    *path = store::unique_path(&dir, &name);
+                    true
+                })
+                .with_download_completed_handler(move |url, path, ok| s_dl(Ev::Downloaded(url, path, ok)));
+        }
 
-        let webview = match built {
+        let webview = match builder.build_as_child(frame) {
             Ok(w) => w,
             Err(e) => return eprintln!("failed to create webview: {e}"),
         };
+        self.lb_registered = true;
         platform::install_blocker(&webview, page_host, self.adblock_off.clone());
         if !self.fullscreen {
             let page = self.page_rect(r.width(), r.height());
@@ -669,6 +726,12 @@ impl BrowserApp {
         platform::on_focus(&webview, move || s(Ev::Focus(id)));
         let s = send.clone();
         platform::on_fullscreen(&webview, move |on| s(Ev::Fullscreen(id, on)));
+        if !cfg!(windows) {
+            platform::set_zoom(&webview, 1.0); // applies the display scale (Linux)
+        }
+        if defer_load {
+            platform::load_after_blocker(&webview, first_load);
+        }
         if !self.ext_loaded {
             self.ext_loaded = true;
             extensions::load_all(&webview, self.ext_notify(ctx));
@@ -693,6 +756,7 @@ impl BrowserApp {
             lazy: req.lazy,
             hidden_since: None,
             suspended: false,
+            drm_offered: String::new(),
         });
         if !req.switch {
             // Opened in the background: the same tab stays active (it may have shifted right).
@@ -1100,6 +1164,7 @@ impl BrowserApp {
         let items = serde_json::json!([
             { "label": "Reload", "cmd": format!("tab:reload:{id}"), "hint": "Ctrl+R" },
             { "label": "Duplicate", "cmd": format!("tab:dup:{id}") },
+            { "label": "Open in default browser", "cmd": format!("tab:external:{id}"), "disabled": !opens_externally(&t.url) },
             { "label": if t.pinned { "Unpin" } else { "Pin" }, "cmd": format!("tab:pin:{id}") },
             { "label": if t.muted { "Unmute tab" } else { "Mute tab" }, "cmd": format!("tab:mute:{id}") },
             { "sep": true },
@@ -1117,6 +1182,22 @@ impl BrowserApp {
         self.show_menu(&format!("tab:{id}"), Anchor::Left(x), items);
     }
 
+    /// A page wants DRM video this engine can't play: offer the default browser, once per page,
+    /// while that tab is the one shown.
+    fn offer_default_browser(&mut self, id: u64, now: f64) {
+        let Some(t) = self.tabs.get_mut(self.active).filter(|t| t.id == id) else { return };
+        if t.drm_offered == t.url {
+            return;
+        }
+        t.drm_offered = t.url.clone();
+        self.toast = Some(Toast {
+            text: "This site needs protected video (DRM).".into(),
+            path: None,
+            open_url: Some(t.url.clone()),
+            until: now + 20.0,
+        });
+    }
+
     /// `tab:<verb>:<tab id>` commands from the tab menu.
     fn tab_cmd(&mut self, cmd: &str, ctx: &egui::Context) {
         let Some((verb, id)) = cmd.split_once(':') else { return };
@@ -1130,6 +1211,7 @@ impl BrowserApp {
                 let _ = self.tabs[i].webview.reload();
             }
             "dup" => self.queue_tab(self.tabs[i].url.clone()),
+            "external" if opens_externally(&self.tabs[i].url) => platform::open_external(&self.tabs[i].url),
             "pin" => {
                 let on = !self.tabs[i].pinned;
                 self.set_pinned(i, on);
@@ -1238,10 +1320,16 @@ impl BrowserApp {
     }
 
     fn focus_chrome(&self, ctx: &egui::Context, id: egui::Id) {
+        self.release_page_focus();
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+
+    /// Take keyboard focus from the page back to our window, so typing reaches the toolbar.
+    fn release_page_focus(&self) {
         if let Some(wv) = self.active_wv() {
             let _ = wv.focus_parent();
         }
-        ctx.memory_mut(|m| m.request_focus(id));
+        platform::focus_window(self.main_window);
     }
 
     fn act(&mut self, a: Action, ctx: &egui::Context) {
@@ -1265,11 +1353,14 @@ impl BrowserApp {
                 }
             }
             Action::Fullscreen(on) => self.set_fullscreen(on, ctx),
-            Action::Pip => {
+            Action::Pip if platform::FEATURES.pip => {
                 if let Some(wv) = self.active_wv() {
                     platform::toggle_pip(wv);
                 }
             }
+            // What this platform can't do (the UI doesn't offer it; shortcuts land here).
+            Action::Pip | Action::Drm => {}
+            Action::Extensions if !platform::FEATURES.extensions => {}
             Action::Extensions => {
                 self.panel_touched = true;
                 if self.panel_open.as_ref().is_some_and(|p| p.kind == PanelKind::Menu) {
@@ -1481,8 +1572,9 @@ impl BrowserApp {
         } else {
             "try { localStorage.removeItem('lb-adblock-off') } catch (_) {}; location.reload()"
         };
-        for t in self.tabs.iter().filter(|t| host_of(&t.url) == host) {
-            let _ = t.webview.evaluate_script(js);
+        // Each tab gets the new rules; this site's tabs reload once theirs are in place.
+        for t in &self.tabs {
+            platform::refresh_blocker(&t.webview, &self.adblock_off, (host_of(&t.url) == host).then_some(js));
         }
     }
 
@@ -1514,7 +1606,7 @@ impl BrowserApp {
             (false, Some(n)) => format!("Download failed: {n}"),
             (false, None) => "Download failed".into(),
         };
-        self.toast = Some(Toast { text, path: path.filter(|_| ok), until: now + 10.0 });
+        self.toast = Some(Toast { text, path: path.filter(|_| ok), open_url: None, until: now + 10.0 });
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -1597,6 +1689,7 @@ impl BrowserApp {
                         f.counts = (i, n);
                     }
                 }
+                Ev::Drm(id) => self.offer_default_browser(id, now),
                 Ev::NewTab(u) => self.queue_from_page(u),
                 Ev::Act(a) => self.act(a, ctx),
                 Ev::Downloaded(url, p, ok) => self.on_download(url, p, ok, now),
@@ -1731,7 +1824,7 @@ impl BrowserApp {
         let (Some(wv), Some(p)) = (&self.panel, &self.panel_open) else { return };
         let rect = self.panel_rect(ctx, p);
         let ppp = ctx.pixels_per_point();
-        let _ = wv.set_bounds(Self::bounds(rect));
+        let _ = wv.set_bounds(platform::page_bounds(rect, ppp));
         platform::round_corners(wv, (rect.width() * ppp).round() as i32, (rect.height() * ppp).round() as i32, (12.0 * ppp).round() as i32);
     }
 
@@ -1786,38 +1879,52 @@ impl BrowserApp {
             let send = self.sender(ctx);
             let s_win = send.clone();
             let history = self.history.clone();
-            let built = WebViewBuilder::new_with_web_context(&mut self.web_context)
+            let register = cfg!(windows) || !self.lb_registered;
+            let (token, page_token) = (self.ipc_token.clone(), self.ipc_token.clone());
+            let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
                 .with_url(&url)
-                .with_bounds(Self::bounds(ERect::from_min_size(egui::Pos2::ZERO, size)))
+                .with_bounds(platform::page_bounds(ERect::from_min_size(egui::Pos2::ZERO, size), ctx.pixels_per_point()))
                 .with_initialization_script(PANEL_SCRIPT)
                 // Don't grab focus on creation: suggestions must keep it in the address bar
                 // (menus and popups are focused explicitly below).
                 .with_focused(false)
-                .with_browser_extensions_enabled(true)
-                .with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history))
                 .with_new_window_req_handler(move |u, _| {
                     s_win(Ev::NewTab(u));
                     s_win(Ev::PanelClose);
                     NewWindowResponse::Deny
                 })
                 .with_ipc_handler(move |req| {
-                    let body = req.body();
-                    let ours = local::is_local_request(req.uri());
+                    let raw = req.body();
+                    let local = local_cmd_from_ipc(raw, &token).filter(|_| local::is_local_request(req.uri()));
+                    // panel.js (injected) sends panel:* unsigned; everything else needs our page.
+                    let body = local.unwrap_or(raw);
                     if body == "panel:close" {
                         send(Ev::PanelClose);
                     } else if let Some((w, h)) = body.strip_prefix("panel:size:").and_then(|s| s.split_once(':')) {
                         if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {
                             send(Ev::PanelSize(w, h));
                         }
-                    } else if let (Some(cmd), true) = (body.strip_prefix("ext:"), ours) {
+                    } else if let (Some(cmd), true) = (body.strip_prefix("ext:"), local.is_some()) {
                         send(Ev::ExtCmd(cmd.to_string()));
-                    } else if let (Some(cmd), true) = (body.strip_prefix("menu:"), ours) {
+                    } else if let (Some(cmd), true) = (body.strip_prefix("menu:"), local.is_some()) {
                         send(Ev::MenuCmd(cmd.to_string()));
                     }
-                })
-                .build_as_child(frame);
-            match built {
-                Ok(wv) => self.panel = Some(wv),
+                });
+            #[cfg(windows)]
+            {
+                builder = builder.with_browser_extensions_enabled(true);
+            }
+            if register {
+                builder = builder.with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history, &page_token));
+            }
+            match builder.build_as_child(frame) {
+                Ok(wv) => {
+                    if !cfg!(windows) {
+                        platform::set_zoom(&wv, 1.0); // applies the display scale (Linux)
+                    }
+                    self.lb_registered = true;
+                    self.panel = Some(wv);
+                }
                 Err(e) => {
                     eprintln!("failed to create panel: {e}");
                     self.panel_open = None;
@@ -1969,7 +2076,7 @@ impl BrowserApp {
     }
 
     fn ext_cmd(&mut self, cmd: &str, ctx: &egui::Context) {
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() || !platform::FEATURES.extensions {
             return;
         }
         let (verb, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
@@ -2108,9 +2215,7 @@ impl BrowserApp {
             "newtab" => self.queue_tab(b.url),
             "rename" => {
                 self.bm_rename = Some((i, b.title, true));
-                if let Some(wv) = self.active_wv() {
-                    let _ = wv.focus_parent(); // typing goes to our window, not the page
-                }
+                self.release_page_focus(); // typing goes to our window, not the page
                 ctx.request_repaint();
             }
             "icon" => {
@@ -2438,7 +2543,7 @@ impl BrowserApp {
             // Leave room for the new-tab button, a strip of draggable space, and the window buttons.
             let width = (tab_row.width() - BTN - 6.0 - 3.0 * WIN_BTN_W - 48.0).max(0.0);
             let area = ERect::from_min_size(tab_row.min, Vec2::new(width, tab_row.height()));
-            let (event, right) = chrome::tab_strip(ui, pal, &views, self.active, area, self.scroll_to_active);
+            let (event, right) = chrome::tab_strip(ui, pal, &views, self.active, area, self.scroll_to_active, platform::FEATURES.tear_off);
             if let Some(e) = event {
                 out.push(UiReq::Tab(e));
             }
@@ -2483,7 +2588,8 @@ impl BrowserApp {
                 .iter()
                 .filter_map(|id| self.ext_items.iter().find(|(i, _, on)| i == id && *on).map(|(i, n, _)| (i.clone(), n.clone())))
                 .collect();
-            let pill_w = (ui.available_width() - (pinned.len() + 1) as f32 * (BTN + 2.0) - 10.0).max(160.0);
+            let ext_buttons = if platform::FEATURES.extensions { pinned.len() + 1 } else { 0 };
+            let pill_w = (ui.available_width() - ext_buttons as f32 * (BTN + 2.0) - 10.0).max(160.0);
             let (pill, _) = ui.allocate_exact_size(Vec2::new(pill_w, PILL_H), egui::Sense::hover());
             let radius = CornerRadius::same(12);
             let p = ui.painter().clone();
@@ -2608,18 +2714,20 @@ impl BrowserApp {
             }
 
             ui.add_space(6.0);
-            for (id, name) in &pinned {
-                let tex = self.ext_icon(ui.ctx(), id);
-                let resp = chrome::image_button(ui, pal, tex.as_ref(), name);
-                self.pin_anchors.insert(id.clone(), resp.rect.right());
-                if resp.clicked() {
-                    out.push(UiReq::ExtCmd(format!("popup:{id}")));
+            if platform::FEATURES.extensions {
+                for (id, name) in &pinned {
+                    let tex = self.ext_icon(ui.ctx(), id);
+                    let resp = chrome::image_button(ui, pal, tex.as_ref(), name);
+                    self.pin_anchors.insert(id.clone(), resp.rect.right());
+                    if resp.clicked() {
+                        out.push(UiReq::ExtCmd(format!("popup:{id}")));
+                    }
                 }
-            }
-            let resp = chrome::icon_button(ui, pal, Icon::Puzzle, "Extensions", true);
-            self.puzzle_right = resp.rect.right();
-            if resp.clicked() {
-                out.push(UiReq::Act(Action::Extensions));
+                let resp = chrome::icon_button(ui, pal, Icon::Puzzle, "Extensions", true);
+                self.puzzle_right = resp.rect.right();
+                if resp.clicked() {
+                    out.push(UiReq::Act(Action::Extensions));
+                }
             }
         });
 
@@ -2690,8 +2798,15 @@ impl BrowserApp {
                     });
                 } else if let Some(t) = &self.toast {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
-                    chrome::paint_icon(&p, r, Icon::Download, pal.accent);
+                    chrome::paint_icon(&p, r, if t.open_url.is_some() { Icon::Lock } else { Icon::Download }, pal.accent);
                     ui.label(egui::RichText::new(&t.text).color(pal.text).size(13.5));
+                    if let Some(url) = &t.open_url {
+                        ui.add_space(6.0);
+                        if ui.link("Open in default browser").clicked() && opens_externally(url) {
+                            platform::open_external(url);
+                            out.push(UiReq::DismissToast);
+                        }
+                    }
                     if let Some(path) = &t.path {
                         ui.add_space(6.0);
                         if ui.link("Open").clicked() {
@@ -2735,8 +2850,8 @@ impl eframe::App for BrowserApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        platform::pump();
         let ctx = ui.ctx().clone();
+        platform::pump(&ctx);
         if self.main_window.is_none() {
             self.main_window = platform::window_id(frame);
         }
@@ -2756,6 +2871,17 @@ impl eframe::App for BrowserApp {
 
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let ppp = ctx.pixels_per_point();
+        if platform::set_scale(ppp) {
+            // The display scale changed (Linux: it's part of each page's zoom).
+            for t in &self.tabs {
+                platform::set_zoom(&t.webview, t.zoom);
+            }
+            if let Some(p) = &self.panel {
+                platform::set_zoom(p, 1.0);
+            }
+            self.last_layout = None;
+            self.place_panel(&ctx);
+        }
         self.frame_pad = if maximized && !self.fullscreen {
             platform::maximized_overhang((96.0 * ppp).round() as u32) as f32 / ppp
         } else {
@@ -2833,9 +2959,7 @@ impl eframe::App for BrowserApp {
         // The webview keeps Win32 keyboard focus after you use the page, so clicking the chrome
         // must hand focus back to our window or typing in the address bar goes nowhere.
         if !self.fullscreen && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !page.contains(p))) {
-            if let Some(wv) = self.active_wv() {
-                let _ = wv.focus_parent();
-            }
+            self.release_page_focus();
         }
 
         // Only touch the webviews when the layout actually changed.
@@ -2851,7 +2975,7 @@ impl eframe::App for BrowserApp {
             let radius = if self.fullscreen { 0 } else { (PAGE_RADIUS * ppp).round() as i32 };
             for t in &self.tabs {
                 let rect = self.pane_of(t.id, page);
-                let _ = t.webview.set_bounds(Self::bounds(rect));
+                let _ = t.webview.set_bounds(platform::page_bounds(rect, ppp));
                 platform::round_corners(&t.webview, (rect.width() * ppp).round() as i32, (rect.height() * ppp).round() as i32, radius);
             }
             ctx.request_repaint();
@@ -2928,6 +3052,7 @@ impl eframe::App for BrowserApp {
                             self.toast = Some(Toast {
                                 text: "Find in page needs a newer WebView2 runtime".into(),
                                 path: None,
+                                open_url: None,
                                 until: now + 6.0,
                             });
                         }
@@ -3011,7 +3136,17 @@ fn main() -> eframe::Result {
     if let Some(at) = launch.at {
         viewport = viewport.with_position(at);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[cfg(target_os = "linux")]
+    {
+        // The pages are X11 child windows, so our window must be an X11 window too (XWayland
+        // on Wayland sessions).
+        options.event_loop_builder = Some(Box::new(|b| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            b.with_x11();
+        }));
+    }
     eframe::run_native(
         "LightBrowser",
         options,
@@ -3044,6 +3179,7 @@ mod tests {
         assert_eq!(Action::from_ipc("reopen"), Some(Action::Reopen));
         assert_eq!(Action::from_ipc("history"), Some(Action::History));
         assert_eq!(Action::from_ipc("bmbar"), Some(Action::BookmarksBar));
+        assert_eq!(Action::from_ipc("drm"), Some(Action::Drm));
         assert_eq!(Action::from_ipc("downloads"), Some(Action::Downloads));
         assert_eq!(Action::from_ipc("devtools"), Some(Action::DevTools));
         assert_eq!(Action::from_ipc("tab:x"), None);
@@ -3061,5 +3197,29 @@ mod tests {
         assert_eq!(super::shortcut_from_ipc(&format!("k:{t}close"), t), None);
         assert_ne!(super::new_ipc_token(), super::new_ipc_token());
         assert_eq!(super::new_ipc_token().len(), 32);
+    }
+    #[test]
+    fn only_web_pages_open_externally() {
+        // Review M3: "Open in default browser" must never hand a file (an .exe…) to the shell.
+        assert!(super::opens_externally("https://example.com/watch"));
+        assert!(super::opens_externally("http://example.com/"));
+        assert!(!super::opens_externally("file:///C:/Users/me/Downloads/setup.exe"));
+        assert!(!super::opens_externally("lb://localhost/"));
+        assert!(!super::opens_externally("javascript:alert(1)"));
+        assert!(!super::opens_externally("not a url"));
+    }
+
+    #[test]
+    fn local_commands_need_the_token() {
+        // Review C1: on Linux the IPC URI can claim `lb:` for a website's message during a
+        // navigation, so our pages also sign their commands with the per-launch secret.
+        let t = "0123456789abcdef0123456789abcdef";
+        assert_eq!(super::local_cmd_from_ipc(&format!("l:{t}:dl:open:0"), t), Some("dl:open:0"));
+        assert_eq!(super::local_cmd_from_ipc("dl:open:0", t), None);
+        assert_eq!(super::local_cmd_from_ipc("l:wrong:dl:open:0", t), None);
+        assert_eq!(super::local_cmd_from_ipc(&format!("l:{t}dl:open:0"), t), None);
+        // Served pages get the prefix filled in.
+        let html = super::sign_page("send(__LB_LOCAL__ + m)", t);
+        assert_eq!(html, format!("send('l:{t}:' + m)"));
     }
 }

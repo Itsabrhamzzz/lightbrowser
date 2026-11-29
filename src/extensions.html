@@ -133,7 +133,7 @@
 <script>
 (() => {
   const $ = id => document.getElementById(id);
-  const send = m => window.ipc.postMessage(m);
+  const send = m => window.ipc.postMessage(__LB_LOCAL__ + m);
   const status = (msg, kind) => { $('status').textContent = msg || ''; $('status').className = kind || ''; };
 
   let lastData = { items: [] };

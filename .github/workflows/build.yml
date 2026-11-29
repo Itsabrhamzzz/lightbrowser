@@ -19,6 +19,40 @@ jobs:
         run: cargo build --locked
       - name: Test
         run: cargo test --locked
+      - name: Check install scripts
+        run: bash -n install.sh uninstall.sh
+
+  arch:
+    # Builds the Arch package (packaging/arch/PKGBUILD) from this commit, installs it with
+    # pacman and checks what it installed.
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Update the system and add a build user (makepkg refuses to run as root)
+        run: |
+          pacman -Syu --noconfirm --needed git desktop-file-utils
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # pkgver() counts commits
+      - name: Build and install the package
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git branch -f ci-package HEAD
+          sudo -u builder git config --global --add safe.directory '*'
+          mkdir /tmp/pkg
+          # Build this commit instead of the GitHub main branch.
+          sed "s|git+https://github.com/Itsabrhamzzz/lightbrowser.git|git+file://$GITHUB_WORKSPACE#branch=ci-package|" packaging/arch/PKGBUILD > /tmp/pkg/PKGBUILD
+          chown -R builder /tmp/pkg
+          cd /tmp/pkg && sudo -u builder makepkg -si --noconfirm
+      - name: Check the installed package
+        run: |
+          pacman -Qi lightbrowser-git
+          pacman -Ql lightbrowser-git
+          if ldd /usr/bin/lightbrowser | grep 'not found'; then exit 1; fi
+          desktop-file-validate /usr/share/applications/lightbrowser.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/lightbrowser.png
 
   windows:
     runs-on: windows-latest

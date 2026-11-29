@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=LightBrowser
+Comment=A light web browser
+Exec=lightbrowser
+Icon=lightbrowser
+Terminal=false
+Categories=Network;WebBrowser;

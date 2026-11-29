@@ -2302,17 +2302,21 @@ name = "lightbrowser"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "gtk",
  "image",
  "resvg",
  "serde",
  "serde_json",
  "ureq",
  "url",
+ "webkit2gtk",
+ "webkit2gtk-sys",
  "webview2-com",
  "windows",
  "winit",
  "winresource",
  "wry",
+ "x11-dl",
  "zip",
 ]
 

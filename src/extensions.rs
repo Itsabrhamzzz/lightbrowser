@@ -7,14 +7,12 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use webview2_com::{
-    take_pwstr, BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
-    ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
-};
-use windows::core::{Interface, BOOL, HSTRING, PWSTR};
-use wry::{WebView, WebViewExtWindows};
+#[cfg(windows)]
+pub use profile::*;
+#[cfg(not(windows))]
+pub use no_profile::*;
 
+#[cfg_attr(not(windows), allow(dead_code))] // nothing loads extensions without WebView2
 pub enum ExtEvent {
     /// An extension folder was added to the profile.
     Loaded { id: String, folder: PathBuf },
@@ -39,128 +37,162 @@ pub fn dir() -> PathBuf {
     d
 }
 
-fn profile(wv: &WebView) -> windows::core::Result<ICoreWebView2Profile7> {
-    unsafe { wv.webview().cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile7>() }
-}
+/// The WebView2 profile calls (Windows only).
+#[cfg(windows)]
+mod profile {
+    use std::path::{Path, PathBuf};
 
-fn ext_id(ext: &ICoreWebView2BrowserExtension) -> String {
-    let mut p = PWSTR::null();
-    unsafe {
-        let _ = ext.Id(&mut p);
-    }
-    take_pwstr(p)
-}
-
-/// Add one unpacked extension folder to the profile.
-pub fn add<F: Fn(ExtEvent) + Clone + 'static>(wv: &WebView, folder: &Path, notify: F) {
-    let folder = folder.to_path_buf();
-    let fail = |n: &F, f: &PathBuf, e: String| n(ExtEvent::LoadFailed { folder: f.clone(), error: e });
-    let profile = match profile(wv) {
-        Ok(p) => p,
-        Err(e) => return fail(&notify, &folder, format!("extensions unavailable: {e}")),
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use webview2_com::{
+        take_pwstr, BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
+        ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
     };
-    let n2 = notify.clone();
-    let f2 = folder.clone();
-    let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |res, ext| {
-        match (res, ext) {
-            (Ok(()), Some(ext)) => n2(ExtEvent::Loaded { id: ext_id(&ext), folder: f2 }),
-            (Err(e), _) => n2(ExtEvent::LoadFailed { folder: f2, error: e.message().to_string() }),
-            _ => n2(ExtEvent::LoadFailed { folder: f2, error: "unknown error".into() }),
+    use windows::core::{Interface, BOOL, HSTRING, PWSTR};
+    use wry::{WebView, WebViewExtWindows};
+
+    use super::{dir, ExtEvent};
+
+    fn profile(wv: &WebView) -> windows::core::Result<ICoreWebView2Profile7> {
+        unsafe { wv.webview().cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile7>() }
+    }
+
+    fn ext_id(ext: &ICoreWebView2BrowserExtension) -> String {
+        let mut p = PWSTR::null();
+        unsafe {
+            let _ = ext.Id(&mut p);
         }
-        Ok(())
-    }));
-    unsafe {
-        if let Err(e) = profile.AddBrowserExtension(&HSTRING::from(folder.as_path()), &handler) {
-            fail(&notify, &folder, e.message().to_string());
+        take_pwstr(p)
+    }
+
+    /// Add one unpacked extension folder to the profile.
+    pub fn add<F: Fn(ExtEvent) + Clone + 'static>(wv: &WebView, folder: &Path, notify: F) {
+        let folder = folder.to_path_buf();
+        let fail = |n: &F, f: &PathBuf, e: String| n(ExtEvent::LoadFailed { folder: f.clone(), error: e });
+        let profile = match profile(wv) {
+            Ok(p) => p,
+            Err(e) => return fail(&notify, &folder, format!("extensions unavailable: {e}")),
+        };
+        let n2 = notify.clone();
+        let f2 = folder.clone();
+        let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |res, ext| {
+            match (res, ext) {
+                (Ok(()), Some(ext)) => n2(ExtEvent::Loaded { id: ext_id(&ext), folder: f2 }),
+                (Err(e), _) => n2(ExtEvent::LoadFailed { folder: f2, error: e.message().to_string() }),
+                _ => n2(ExtEvent::LoadFailed { folder: f2, error: "unknown error".into() }),
+            }
+            Ok(())
+        }));
+        unsafe {
+            if let Err(e) = profile.AddBrowserExtension(&HSTRING::from(folder.as_path()), &handler) {
+                fail(&notify, &folder, e.message().to_string());
+            }
         }
     }
-}
 
-/// Add every extension folder (one containing a manifest.json) in the extensions directory.
-pub fn load_all<F: Fn(ExtEvent) + Clone + 'static>(wv: &WebView, notify: F) {
-    let Ok(entries) = std::fs::read_dir(dir()) else { return };
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.join("manifest.json").is_file() {
-            add(wv, &p, notify.clone());
+    /// Add every extension folder (one containing a manifest.json) in the extensions directory.
+    pub fn load_all<F: Fn(ExtEvent) + Clone + 'static>(wv: &WebView, notify: F) {
+        let Ok(entries) = std::fs::read_dir(dir()) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.join("manifest.json").is_file() {
+                add(wv, &p, notify.clone());
+            }
         }
     }
-}
 
-fn with_extensions<F>(wv: &WebView, f: F)
-where
-    F: FnOnce(Vec<ICoreWebView2BrowserExtension>) + 'static,
-{
-    let Ok(profile) = profile(wv) else { return };
-    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |_, list| {
-        let mut out = vec![];
-        if let Some(list) = list {
-            let mut n = 0u32;
-            unsafe {
-                let _ = list.Count(&mut n);
-                for i in 0..n {
-                    if let Ok(ext) = list.GetValueAtIndex(i) {
-                        out.push(ext);
+    fn with_extensions<F>(wv: &WebView, f: F)
+    where
+        F: FnOnce(Vec<ICoreWebView2BrowserExtension>) + 'static,
+    {
+        let Ok(profile) = profile(wv) else { return };
+        let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |_, list| {
+            let mut out = vec![];
+            if let Some(list) = list {
+                let mut n = 0u32;
+                unsafe {
+                    let _ = list.Count(&mut n);
+                    for i in 0..n {
+                        if let Ok(ext) = list.GetValueAtIndex(i) {
+                            out.push(ext);
+                        }
                     }
                 }
             }
+            f(out);
+            Ok(())
+        }));
+        unsafe {
+            let _ = profile.GetBrowserExtensions(&handler);
         }
-        f(out);
-        Ok(())
-    }));
-    unsafe {
-        let _ = profile.GetBrowserExtensions(&handler);
+    }
+
+    pub fn list<F: Fn(ExtEvent) + 'static>(wv: &WebView, notify: F) {
+        with_extensions(wv, move |exts| {
+            let items = exts
+                .iter()
+                .map(|ext| {
+                    let mut name = PWSTR::null();
+                    let mut on = BOOL(0);
+                    unsafe {
+                        let _ = ext.Name(&mut name);
+                        let _ = ext.IsEnabled(&mut on);
+                    }
+                    (ext_id(ext), take_pwstr(name), on.as_bool())
+                })
+                .collect();
+            notify(ExtEvent::List(items));
+        });
+    }
+
+    pub fn set_enabled<F: Fn(ExtEvent) + 'static>(wv: &WebView, id: String, on: bool, notify: F) {
+        with_extensions(wv, move |exts| {
+            if let Some(ext) = exts.into_iter().find(|e| ext_id(e) == id) {
+                let h = BrowserExtensionEnableCompletedHandler::create(Box::new(move |_| {
+                    notify(ExtEvent::Changed);
+                    Ok(())
+                }));
+                unsafe {
+                    let _ = ext.Enable(on, &h);
+                }
+            }
+        });
+    }
+
+    /// Remove from the profile and delete its folder (only if it's inside our extensions directory).
+    pub fn remove<F: Fn(ExtEvent) + 'static>(wv: &WebView, id: String, folder: Option<PathBuf>, notify: F) {
+        with_extensions(wv, move |exts| {
+            if let Some(ext) = exts.into_iter().find(|e| ext_id(e) == id) {
+                let h = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_| {
+                    if let Some(f) = folder.filter(|f| f.starts_with(dir())) {
+                        let _ = std::fs::remove_dir_all(f);
+                    }
+                    notify(ExtEvent::Changed);
+                    Ok(())
+                }));
+                unsafe {
+                    let _ = ext.Remove(&h);
+                }
+            }
+        });
     }
 }
 
-pub fn list<F: Fn(ExtEvent) + 'static>(wv: &WebView, notify: F) {
-    with_extensions(wv, move |exts| {
-        let items = exts
-            .iter()
-            .map(|ext| {
-                let mut name = PWSTR::null();
-                let mut on = BOOL(0);
-                unsafe {
-                    let _ = ext.Name(&mut name);
-                    let _ = ext.IsEnabled(&mut on);
-                }
-                (ext_id(ext), take_pwstr(name), on.as_bool())
-            })
-            .collect();
-        notify(ExtEvent::List(items));
-    });
-}
+/// Engines without Chrome extensions: nothing is ever loaded (the UI hides extensions there).
+#[cfg(not(windows))]
+mod no_profile {
+    use std::path::{Path, PathBuf};
 
-pub fn set_enabled<F: Fn(ExtEvent) + 'static>(wv: &WebView, id: String, on: bool, notify: F) {
-    with_extensions(wv, move |exts| {
-        if let Some(ext) = exts.into_iter().find(|e| ext_id(e) == id) {
-            let h = BrowserExtensionEnableCompletedHandler::create(Box::new(move |_| {
-                notify(ExtEvent::Changed);
-                Ok(())
-            }));
-            unsafe {
-                let _ = ext.Enable(on, &h);
-            }
-        }
-    });
-}
+    use wry::WebView;
 
-/// Remove from the profile and delete its folder (only if it's inside our extensions directory).
-pub fn remove<F: Fn(ExtEvent) + 'static>(wv: &WebView, id: String, folder: Option<PathBuf>, notify: F) {
-    with_extensions(wv, move |exts| {
-        if let Some(ext) = exts.into_iter().find(|e| ext_id(e) == id) {
-            let h = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_| {
-                if let Some(f) = folder.filter(|f| f.starts_with(dir())) {
-                    let _ = std::fs::remove_dir_all(f);
-                }
-                notify(ExtEvent::Changed);
-                Ok(())
-            }));
-            unsafe {
-                let _ = ext.Remove(&h);
-            }
-        }
-    });
+    use super::ExtEvent;
+
+    pub fn add<F: Fn(ExtEvent) + Clone + 'static>(_wv: &WebView, _folder: &Path, _notify: F) {}
+    pub fn load_all<F: Fn(ExtEvent) + Clone + 'static>(_wv: &WebView, _notify: F) {}
+    pub fn list<F: Fn(ExtEvent) + 'static>(_wv: &WebView, notify: F) {
+        notify(ExtEvent::List(vec![]));
+    }
+    pub fn set_enabled<F: Fn(ExtEvent) + 'static>(_wv: &WebView, _id: String, _on: bool, _notify: F) {}
+    pub fn remove<F: Fn(ExtEvent) + 'static>(_wv: &WebView, _id: String, _folder: Option<PathBuf>, _notify: F) {}
 }
 
 /// Popup page and options page paths from an extension's manifest.

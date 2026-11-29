@@ -294,6 +294,8 @@ pub fn tab_strip(
     active: usize,
     area: Rect,
     scroll_to_active: bool,
+    // Whether dragging a tab out of the strip can make it a window of its own.
+    tear_off: bool,
 ) -> (Option<TabEvent>, f32) {
     // Pinned tabs (always first) are a fixed icon-only width; the rest share the remaining space.
     let pinned_n = tabs.iter().take_while(|t| t.pinned).count();
@@ -499,7 +501,7 @@ pub fn tab_strip(
         }
 
         let pointer = ui.input(|inp| inp.pointer.latest_pos());
-        let torn = |p: Pos2| (p.y - strip.center().y).abs() > DETACH_DIST;
+        let torn = |p: Pos2| tear_off && (p.y - strip.center().y).abs() > DETACH_DIST;
         if resp.dragged() {
             match pointer {
                 // Far enough out: show the tab following the pointer, ready to become a window.
