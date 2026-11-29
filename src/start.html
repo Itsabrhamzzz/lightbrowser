@@ -241,7 +241,7 @@
   try { s = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (_) { s = { ...DEFAULTS }; }
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (_) {} };
   const $ = id => document.getElementById(id);
-  const post = m => { try { window.ipc.postMessage(m); } catch (_) {} };
+  const post = m => { try { window.ipc.postMessage(__LB_LOCAL__ + m); } catch (_) {} };
   const browser = { engine: 'https://duckduckgo.com/?q=', restore_session: true, accent: ACCENTS[0], show_bookmarks_bar: true };
 
   const hostOf = u => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (_) { return ''; } };

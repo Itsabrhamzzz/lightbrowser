@@ -55,7 +55,7 @@
   const q = new URLSearchParams(location.search);
   const url = q.get('url') || '';
   const saved = q.get('saved') === '1';
-  const post = m => { try { window.ipc.postMessage(m); } catch (_) {} };
+  const post = m => { try { window.ipc.postMessage(__LB_LOCAL__ + m); } catch (_) {} };
   $('name').value = q.get('title') || '';
   $('icon').checked = q.get('icon') === '1';
   if (saved) { $('heading').textContent = 'Edit bookmark'; $('remove').hidden = false; $('save').textContent = 'Done'; }

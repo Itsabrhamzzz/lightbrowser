@@ -85,7 +85,7 @@
 <script>
 (() => {
   const $ = id => document.getElementById(id);
-  const send = m => { try { window.ipc.postMessage(m); } catch (_) {} };
+  const send = m => { try { window.ipc.postMessage(__LB_LOCAL__ + m); } catch (_) {} };
   const X = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
   const host = u => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (_) { return ''; } };
   let all = [];

@@ -363,6 +363,17 @@ fn shortcut_from_ipc(body: &str, token: &str) -> Option<Action> {
     Action::from_ipc(rest)
 }
 
+/// A command from one of our own pages: `l:<token>:<command>`. The served pages carry the
+/// per-launch secret (see `sign_page`), which websites can't read.
+fn local_cmd_from_ipc<'a>(body: &'a str, token: &str) -> Option<&'a str> {
+    body.strip_prefix("l:")?.strip_prefix(token)?.strip_prefix(':')
+}
+
+/// Fill a page's `__LB_LOCAL__` placeholder with the JS string that prefixes its commands.
+fn sign_page(html: &str, token: &str) -> String {
+    html.replace("__LB_LOCAL__", &format!("'l:{token}:'"))
+}
+
 fn tab_mut(tabs: &mut [Tab], id: u64) -> Option<&mut Tab> {
     tabs.iter_mut().find(|t| t.id == id)
 }
@@ -411,7 +422,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 type History = Arc<Mutex<Vec<store::HistoryEntry>>>;
 
 /// Pages served on our local origin (see `local.rs`): the start page, extensions page, and a tiny JSON API.
-fn serve_local(path: &str, history: &History) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+fn serve_local(path: &str, history: &History, token: &str) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
     match path {
         "/api/downloads" => {
             // Newest first; `i` is the index the page sends back in commands.
@@ -461,7 +472,8 @@ fn serve_local(path: &str, history: &History) -> wry::http::Response<std::borrow
             };
             wry::http::Response::builder()
                 .header("Content-Type", "text/html; charset=utf-8")
-                .body(std::borrow::Cow::Borrowed(page.as_bytes()))
+                .header("Cache-Control", "no-store")
+                .body(std::borrow::Cow::Owned(sign_page(page, token).into_bytes()))
                 .expect("static response")
         }
     }
@@ -591,6 +603,7 @@ impl BrowserApp {
         let page_host = Arc::new(Mutex::new(host_of(url)));
         let nav_host = page_host.clone();
         let token = self.ipc_token.clone();
+        let page_token = self.ipc_token.clone();
         let first_load = if req.lazy { "about:blank" } else { url };
         // WebKitGTK shares the `lb` protocol and download handlers across the whole context (a
         // second registration fails), so there only the first webview registers them.
@@ -622,15 +635,18 @@ impl BrowserApp {
             .with_ipc_handler(move |req| {
                 let body = req.body();
                 let host = req.uri().host().unwrap_or("");
-                let ours = local::is_local_request(req.uri());
-                if let Some(cmd) = body.strip_prefix("ext:") {
-                    // Only our own pages may manage extensions; the Web Store may only request installs.
-                    if ours || (host == "chromewebstore.google.com" && cmd.starts_with("install:")) {
-                        s_ipc(Ev::ExtCmd(cmd.to_string()));
+                // Our pages: served from our origin *and* signed with the secret.
+                let local = local_cmd_from_ipc(body, &token).filter(|_| local::is_local_request(req.uri()));
+                if let Some(cmd) = local {
+                    if let Some(ext) = cmd.strip_prefix("ext:") {
+                        s_ipc(Ev::ExtCmd(ext.to_string()));
+                    } else if ["set:", "bm:", "hist:", "dl:"].iter().any(|p| cmd.starts_with(p)) {
+                        s_ipc(Ev::LocalCmd(cmd.to_string()));
                     }
-                } else if ["set:", "bm:", "hist:", "dl:"].iter().any(|p| body.starts_with(p)) {
-                    if ours {
-                        s_ipc(Ev::LocalCmd(body.clone()));
+                } else if let Some(cmd) = body.strip_prefix("ext:") {
+                    // The Web Store may only request installs.
+                    if host == "chromewebstore.google.com" && cmd.starts_with("install:") {
+                        s_ipc(Ev::ExtCmd(cmd.to_string()));
                     }
                 } else if let Some(a) = shortcut_from_ipc(body, &token) {
                     if a == Action::Drm {
@@ -662,7 +678,7 @@ impl BrowserApp {
         }
         if register {
             builder = builder
-                .with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history))
+                .with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history, &page_token))
                 .with_download_started_handler(|_url, path| {
                     // Save into Downloads without overwriting an existing file.
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into());
@@ -1858,6 +1874,7 @@ impl BrowserApp {
             let s_win = send.clone();
             let history = self.history.clone();
             let register = cfg!(windows) || !self.lb_registered;
+            let (token, page_token) = (self.ipc_token.clone(), self.ipc_token.clone());
             let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
                 .with_url(&url)
                 .with_bounds(platform::page_bounds(ERect::from_min_size(egui::Pos2::ZERO, size), ctx.pixels_per_point()))
@@ -1871,17 +1888,19 @@ impl BrowserApp {
                     NewWindowResponse::Deny
                 })
                 .with_ipc_handler(move |req| {
-                    let body = req.body();
-                    let ours = local::is_local_request(req.uri());
+                    let raw = req.body();
+                    let local = local_cmd_from_ipc(raw, &token).filter(|_| local::is_local_request(req.uri()));
+                    // panel.js (injected) sends panel:* unsigned; everything else needs our page.
+                    let body = local.unwrap_or(raw);
                     if body == "panel:close" {
                         send(Ev::PanelClose);
                     } else if let Some((w, h)) = body.strip_prefix("panel:size:").and_then(|s| s.split_once(':')) {
                         if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {
                             send(Ev::PanelSize(w, h));
                         }
-                    } else if let (Some(cmd), true) = (body.strip_prefix("ext:"), ours) {
+                    } else if let (Some(cmd), true) = (body.strip_prefix("ext:"), local.is_some()) {
                         send(Ev::ExtCmd(cmd.to_string()));
-                    } else if let (Some(cmd), true) = (body.strip_prefix("menu:"), ours) {
+                    } else if let (Some(cmd), true) = (body.strip_prefix("menu:"), local.is_some()) {
                         send(Ev::MenuCmd(cmd.to_string()));
                     }
                 });
@@ -1890,7 +1909,7 @@ impl BrowserApp {
                 builder = builder.with_browser_extensions_enabled(true);
             }
             if register {
-                builder = builder.with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history));
+                builder = builder.with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history, &page_token));
             }
             match builder.build_as_child(frame) {
                 Ok(wv) => {
@@ -3178,5 +3197,18 @@ mod tests {
         assert_eq!(super::shortcut_from_ipc(&format!("k:{t}close"), t), None);
         assert_ne!(super::new_ipc_token(), super::new_ipc_token());
         assert_eq!(super::new_ipc_token().len(), 32);
+    }
+    #[test]
+    fn local_commands_need_the_token() {
+        // Review C1: on Linux the IPC URI can claim `lb:` for a website's message during a
+        // navigation, so our pages also sign their commands with the per-launch secret.
+        let t = "0123456789abcdef0123456789abcdef";
+        assert_eq!(super::local_cmd_from_ipc(&format!("l:{t}:dl:open:0"), t), Some("dl:open:0"));
+        assert_eq!(super::local_cmd_from_ipc("dl:open:0", t), None);
+        assert_eq!(super::local_cmd_from_ipc("l:wrong:dl:open:0", t), None);
+        assert_eq!(super::local_cmd_from_ipc(&format!("l:{t}dl:open:0"), t), None);
+        // Served pages get the prefix filled in.
+        let html = super::sign_page("send(__LB_LOCAL__ + m)", t);
+        assert_eq!(html, format!("send('l:{t}:' + m)"));
     }
 }

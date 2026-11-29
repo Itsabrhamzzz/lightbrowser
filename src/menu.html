@@ -40,7 +40,7 @@
   <div id="list"></div>
 <script>
 (() => {
-  const send = m => { try { window.ipc.postMessage(m); } catch (_) {} };
+  const send = m => { try { window.ipc.postMessage(__LB_LOCAL__ + m); } catch (_) {} };
   const svg = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
   const ICONS = {
     search: svg('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>'),
