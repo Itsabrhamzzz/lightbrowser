@@ -56,6 +56,7 @@ const KEY_SCRIPT: &str = include_str!("scripts/key.js");
 const AD_SCRIPT: &str = include_str!("scripts/ad.js");
 const STORE_SCRIPT: &str = include_str!("scripts/store.js");
 const PIP_SCRIPT: &str = include_str!("scripts/pip.js");
+const DRM_SCRIPT: &str = include_str!("scripts/drm.js");
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
 const ZOOM_STEPS: [f64; 17] = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
@@ -71,6 +72,8 @@ enum Action {
     Fullscreen(bool),
     Pip,
     Extensions,
+    /// The page asked for DRM, which this engine lacks (sent by drm.js, never a shortcut).
+    Drm,
     History,
     Downloads,
     BookmarksBar,
@@ -115,6 +118,7 @@ impl Action {
             "prev" => Self::PrevTab,
             "reopen" => Self::Reopen,
             "pagedown" => Self::PageDown,
+            "drm" => Self::Drm,
             _ => Self::GoTab(s.strip_prefix("tab:")?.parse().ok()?),
         })
     }
@@ -136,6 +140,8 @@ enum Ev {
     /// The tab's page entered / left fullscreen (WebView2's own event).
     Fullscreen(u64, bool),
     FindCount(u64, i32, i32),
+    /// The tab's page asked for DRM-protected video, which this engine can't play.
+    Drm(u64),
     NewTab(String),
     Act(Action),
     /// A download finished: (source URL, saved file, succeeded).
@@ -172,6 +178,8 @@ struct Tab {
     hidden_since: Option<std::time::Instant>,
     /// Suspended by us after being hidden a while (WebView2 resumes it when shown).
     suspended: bool,
+    /// The page we last offered to open in the default browser because it wanted DRM.
+    drm_offered: String,
 }
 
 /// A tab waiting to be opened (next frame, when the window frame is available).
@@ -238,6 +246,8 @@ struct OpenPanel {
 struct Toast {
     text: String,
     path: Option<PathBuf>,
+    /// A page the toast offers to open in the default browser.
+    open_url: Option<String>,
     until: f64,
 }
 
@@ -312,6 +322,8 @@ struct BrowserApp {
     bm_rename: Option<(usize, String, bool)>,
     /// key.js with this run's IPC secret filled in.
     key_script: String,
+    /// drm.js with this run's IPC secret filled in.
+    drm_script: String,
     ipc_token: Arc<str>,
     /// Sites with ad blocking turned off, shared with every tab's request filter.
     adblock_off: platform::AdblockOff,
@@ -526,6 +538,7 @@ impl BrowserApp {
             adblock_off,
             lb_registered: false,
             key_script: KEY_SCRIPT.replace("__LB_TOKEN__", &ipc_token),
+            drm_script: DRM_SCRIPT.replace("__LB_TOKEN__", &ipc_token),
             ipc_token: ipc_token.into(),
             panel_touched: false,
             puzzle_right: 0.0,
@@ -620,6 +633,9 @@ impl BrowserApp {
                         s_ipc(Ev::LocalCmd(body.clone()));
                     }
                 } else if let Some(a) = shortcut_from_ipc(body, &token) {
+                    if a == Action::Drm {
+                        return s_ipc(Ev::Drm(id));
+                    }
                     if a == Action::PageDown {
                         // A click in this page also makes it the active side of a split (the focus
                         // event covers clicks inside iframes, which don't send this).
@@ -633,6 +649,9 @@ impl BrowserApp {
         }
         if platform::FEATURES.extensions {
             builder = builder.with_initialization_script(STORE_SCRIPT);
+        }
+        if !platform::FEATURES.drm {
+            builder = builder.with_initialization_script(&self.drm_script);
         }
         if !defer_load {
             builder = builder.with_url(first_load);
@@ -715,6 +734,7 @@ impl BrowserApp {
             lazy: req.lazy,
             hidden_since: None,
             suspended: false,
+            drm_offered: String::new(),
         });
         if !req.switch {
             // Opened in the background: the same tab stays active (it may have shifted right).
@@ -1122,6 +1142,7 @@ impl BrowserApp {
         let items = serde_json::json!([
             { "label": "Reload", "cmd": format!("tab:reload:{id}"), "hint": "Ctrl+R" },
             { "label": "Duplicate", "cmd": format!("tab:dup:{id}") },
+            { "label": "Open in default browser", "cmd": format!("tab:external:{id}"), "disabled": is_internal(&t.url) },
             { "label": if t.pinned { "Unpin" } else { "Pin" }, "cmd": format!("tab:pin:{id}") },
             { "label": if t.muted { "Unmute tab" } else { "Mute tab" }, "cmd": format!("tab:mute:{id}") },
             { "sep": true },
@@ -1139,6 +1160,22 @@ impl BrowserApp {
         self.show_menu(&format!("tab:{id}"), Anchor::Left(x), items);
     }
 
+    /// A page wants DRM video this engine can't play: offer the default browser, once per page,
+    /// while that tab is the one shown.
+    fn offer_default_browser(&mut self, id: u64, now: f64) {
+        let Some(t) = self.tabs.get_mut(self.active).filter(|t| t.id == id) else { return };
+        if t.drm_offered == t.url {
+            return;
+        }
+        t.drm_offered = t.url.clone();
+        self.toast = Some(Toast {
+            text: "This site needs protected video (DRM).".into(),
+            path: None,
+            open_url: Some(t.url.clone()),
+            until: now + 20.0,
+        });
+    }
+
     /// `tab:<verb>:<tab id>` commands from the tab menu.
     fn tab_cmd(&mut self, cmd: &str, ctx: &egui::Context) {
         let Some((verb, id)) = cmd.split_once(':') else { return };
@@ -1152,6 +1189,7 @@ impl BrowserApp {
                 let _ = self.tabs[i].webview.reload();
             }
             "dup" => self.queue_tab(self.tabs[i].url.clone()),
+            "external" => platform::open_external(&self.tabs[i].url),
             "pin" => {
                 let on = !self.tabs[i].pinned;
                 self.set_pinned(i, on);
@@ -1299,7 +1337,7 @@ impl BrowserApp {
                 }
             }
             // What this platform can't do (the UI doesn't offer it; shortcuts land here).
-            Action::Pip => {}
+            Action::Pip | Action::Drm => {}
             Action::Extensions if !platform::FEATURES.extensions => {}
             Action::Extensions => {
                 self.panel_touched = true;
@@ -1546,7 +1584,7 @@ impl BrowserApp {
             (false, Some(n)) => format!("Download failed: {n}"),
             (false, None) => "Download failed".into(),
         };
-        self.toast = Some(Toast { text, path: path.filter(|_| ok), until: now + 10.0 });
+        self.toast = Some(Toast { text, path: path.filter(|_| ok), open_url: None, until: now + 10.0 });
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -1629,6 +1667,7 @@ impl BrowserApp {
                         f.counts = (i, n);
                     }
                 }
+                Ev::Drm(id) => self.offer_default_browser(id, now),
                 Ev::NewTab(u) => self.queue_from_page(u),
                 Ev::Act(a) => self.act(a, ctx),
                 Ev::Downloaded(url, p, ok) => self.on_download(url, p, ok, now),
@@ -2734,8 +2773,15 @@ impl BrowserApp {
                     });
                 } else if let Some(t) = &self.toast {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
-                    chrome::paint_icon(&p, r, Icon::Download, pal.accent);
+                    chrome::paint_icon(&p, r, if t.open_url.is_some() { Icon::Lock } else { Icon::Download }, pal.accent);
                     ui.label(egui::RichText::new(&t.text).color(pal.text).size(13.5));
+                    if let Some(url) = &t.open_url {
+                        ui.add_space(6.0);
+                        if ui.link("Open in default browser").clicked() {
+                            platform::open_external(url);
+                            out.push(UiReq::DismissToast);
+                        }
+                    }
                     if let Some(path) = &t.path {
                         ui.add_space(6.0);
                         if ui.link("Open").clicked() {
@@ -2987,6 +3033,7 @@ impl eframe::App for BrowserApp {
                             self.toast = Some(Toast {
                                 text: "Find in page needs a newer WebView2 runtime".into(),
                                 path: None,
+                                open_url: None,
                                 until: now + 6.0,
                             });
                         }
@@ -3113,6 +3160,7 @@ mod tests {
         assert_eq!(Action::from_ipc("reopen"), Some(Action::Reopen));
         assert_eq!(Action::from_ipc("history"), Some(Action::History));
         assert_eq!(Action::from_ipc("bmbar"), Some(Action::BookmarksBar));
+        assert_eq!(Action::from_ipc("drm"), Some(Action::Drm));
         assert_eq!(Action::from_ipc("downloads"), Some(Action::Downloads));
         assert_eq!(Action::from_ipc("devtools"), Some(Action::DevTools));
         assert_eq!(Action::from_ipc("tab:x"), None);
