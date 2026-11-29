@@ -19,6 +19,8 @@ jobs:
         run: cargo build --locked
       - name: Test
         run: cargo test --locked
+      - name: Check install scripts
+        run: bash -n install.sh uninstall.sh
 
   windows:
     runs-on: windows-latest
