@@ -589,8 +589,6 @@ impl BrowserApp {
             .with_bounds(bounds)
             .with_initialization_script(&self.key_script)
             .with_initialization_script(AD_SCRIPT)
-            .with_initialization_script_for_main_only(PIP_SCRIPT, false)
-            .with_initialization_script(STORE_SCRIPT)
             // A background tab mustn't take keyboard focus from the page being used.
             .with_focused(req.switch)
             .with_devtools(true)
@@ -630,6 +628,12 @@ impl BrowserApp {
                     s_ipc(Ev::Act(a));
                 }
             });
+        if platform::FEATURES.pip {
+            builder = builder.with_initialization_script_for_main_only(PIP_SCRIPT, false);
+        }
+        if platform::FEATURES.extensions {
+            builder = builder.with_initialization_script(STORE_SCRIPT);
+        }
         if !defer_load {
             builder = builder.with_url(first_load);
         }
@@ -1289,11 +1293,14 @@ impl BrowserApp {
                 }
             }
             Action::Fullscreen(on) => self.set_fullscreen(on, ctx),
-            Action::Pip => {
+            Action::Pip if platform::FEATURES.pip => {
                 if let Some(wv) = self.active_wv() {
                     platform::toggle_pip(wv);
                 }
             }
+            // What this platform can't do (the UI doesn't offer it; shortcuts land here).
+            Action::Pip => {}
+            Action::Extensions if !platform::FEATURES.extensions => {}
             Action::Extensions => {
                 self.panel_touched = true;
                 if self.panel_open.as_ref().is_some_and(|p| p.kind == PanelKind::Menu) {
@@ -2005,7 +2012,7 @@ impl BrowserApp {
     }
 
     fn ext_cmd(&mut self, cmd: &str, ctx: &egui::Context) {
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() || !platform::FEATURES.extensions {
             return;
         }
         let (verb, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
@@ -2472,7 +2479,7 @@ impl BrowserApp {
             // Leave room for the new-tab button, a strip of draggable space, and the window buttons.
             let width = (tab_row.width() - BTN - 6.0 - 3.0 * WIN_BTN_W - 48.0).max(0.0);
             let area = ERect::from_min_size(tab_row.min, Vec2::new(width, tab_row.height()));
-            let (event, right) = chrome::tab_strip(ui, pal, &views, self.active, area, self.scroll_to_active);
+            let (event, right) = chrome::tab_strip(ui, pal, &views, self.active, area, self.scroll_to_active, platform::FEATURES.tear_off);
             if let Some(e) = event {
                 out.push(UiReq::Tab(e));
             }
@@ -2517,7 +2524,8 @@ impl BrowserApp {
                 .iter()
                 .filter_map(|id| self.ext_items.iter().find(|(i, _, on)| i == id && *on).map(|(i, n, _)| (i.clone(), n.clone())))
                 .collect();
-            let pill_w = (ui.available_width() - (pinned.len() + 1) as f32 * (BTN + 2.0) - 10.0).max(160.0);
+            let ext_buttons = if platform::FEATURES.extensions { pinned.len() + 1 } else { 0 };
+            let pill_w = (ui.available_width() - ext_buttons as f32 * (BTN + 2.0) - 10.0).max(160.0);
             let (pill, _) = ui.allocate_exact_size(Vec2::new(pill_w, PILL_H), egui::Sense::hover());
             let radius = CornerRadius::same(12);
             let p = ui.painter().clone();
@@ -2642,18 +2650,20 @@ impl BrowserApp {
             }
 
             ui.add_space(6.0);
-            for (id, name) in &pinned {
-                let tex = self.ext_icon(ui.ctx(), id);
-                let resp = chrome::image_button(ui, pal, tex.as_ref(), name);
-                self.pin_anchors.insert(id.clone(), resp.rect.right());
-                if resp.clicked() {
-                    out.push(UiReq::ExtCmd(format!("popup:{id}")));
+            if platform::FEATURES.extensions {
+                for (id, name) in &pinned {
+                    let tex = self.ext_icon(ui.ctx(), id);
+                    let resp = chrome::image_button(ui, pal, tex.as_ref(), name);
+                    self.pin_anchors.insert(id.clone(), resp.rect.right());
+                    if resp.clicked() {
+                        out.push(UiReq::ExtCmd(format!("popup:{id}")));
+                    }
                 }
-            }
-            let resp = chrome::icon_button(ui, pal, Icon::Puzzle, "Extensions", true);
-            self.puzzle_right = resp.rect.right();
-            if resp.clicked() {
-                out.push(UiReq::Act(Action::Extensions));
+                let resp = chrome::icon_button(ui, pal, Icon::Puzzle, "Extensions", true);
+                self.puzzle_right = resp.rect.right();
+                if resp.clicked() {
+                    out.push(UiReq::Act(Action::Extensions));
+                }
             }
         });
 
