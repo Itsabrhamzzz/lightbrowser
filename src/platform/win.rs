@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::Features;
+use super::{AdblockOff, Features};
 
 pub const FEATURES: Features = Features { extensions: true, pip: true, tear_off: true, drm: true };
 
@@ -40,11 +40,31 @@ use wry::{WebView, WebViewExtWindows};
 
 use crate::adblock;
 
+/// The request filter reads `off` live, so a changed list only needs `then_run` (e.g. a reload).
+pub fn refresh_blocker(wv: &WebView, _off: &AdblockOff, then_run: Option<&'static str>) {
+    if let Some(js) = then_run {
+        let _ = wv.evaluate_script(js);
+    }
+}
+
+/// A page rectangle (egui points) as webview bounds; WebView2 scales logical units itself.
+pub fn page_bounds(rect: eframe::egui::Rect, _ppp: f32) -> wry::Rect {
+    wry::Rect {
+        position: wry::dpi::LogicalPosition::new(rect.left() as f64, rect.top() as f64).into(),
+        size: wry::dpi::LogicalSize::new(rect.width() as f64, rect.height() as f64).into(),
+    }
+}
+
+/// WebView2 follows the display scale itself.
+pub fn set_scale(_ppp: f32) -> bool {
+    false
+}
+
+/// `focus_parent` already gives our window the keyboard focus on Windows.
+pub fn focus_window(_id: Option<isize>) {}
+
 /// Toolbar/shortcut entry point into the injected PiP helper (scripts/pip.js).
 const PIP_JS: &str = "(async () => window.__lbTogglePip ? await window.__lbTogglePip() : 'unavailable')()";
-
-/// Sites where ad blocking is off, shared with every tab's request filter.
-pub type AdblockOff = std::sync::Arc<std::sync::RwLock<std::collections::HashSet<String>>>;
 
 /// Drop ad/tracker requests at the network layer, unless the page's own site (`page_host`, kept
 /// up to date by the caller) is in `off`.

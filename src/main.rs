@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex};
 use chrome::{Icon, TabEvent, TabView, BTN, TAB_H};
 use theme::Palette;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, Rect as ERect, Stroke, TextureHandle, Vec2};
+#[cfg(windows)]
 use wry::WebViewBuilderExtWindows;
-use wry::{dpi, NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
 /// Height of the two toolbar rows; a strip (find bar / download notice) can be added below.
 const CHROME_H: f32 = 92.0;
@@ -314,6 +315,8 @@ struct BrowserApp {
     ipc_token: Arc<str>,
     /// Sites with ad blocking turned off, shared with every tab's request filter.
     adblock_off: platform::AdblockOff,
+    /// Whether the `lb` protocol and download handlers are registered (WebKitGTK: once per context).
+    lb_registered: bool,
     /// Site icons by host, collected from tabs, for the bookmarks bar.
     favicons: std::collections::HashMap<String, TextureHandle>,
     /// Set when the dropdown panel was used this frame (so a chrome click doesn't also close it).
@@ -521,6 +524,7 @@ impl BrowserApp {
             bm_rename: None,
             favicons: Default::default(),
             adblock_off,
+            lb_registered: false,
             key_script: KEY_SCRIPT.replace("__LB_TOKEN__", &ipc_token),
             ipc_token: ipc_token.into(),
             panel_touched: false,
@@ -561,19 +565,12 @@ impl BrowserApp {
         ERect::from_min_max(egui::pos2(inset, top), egui::pos2((w - inset).max(inset + 1.0), (h - inset).max(top + 1.0)))
     }
 
-    fn bounds(page: ERect) -> Rect {
-        Rect {
-            position: dpi::LogicalPosition::new(page.left() as f64, page.top() as f64).into(),
-            size: dpi::LogicalSize::new(page.width() as f64, page.height() as f64).into(),
-        }
-    }
-
     fn open_tab(&mut self, frame: &eframe::Frame, ctx: &egui::Context, req: NewTab) {
         let url = req.url.as_str();
         let id = self.next_id;
         self.next_id += 1;
         let r = ctx.content_rect();
-        let bounds = Self::bounds(self.page_rect(r.width(), r.height()));
+        let bounds = platform::page_bounds(self.page_rect(r.width(), r.height()), ctx.pixels_per_point());
         let send = self.sender(ctx);
         let (s_nav, s_title, s_win, s_load, s_ipc, s_dl) =
             (send.clone(), send.clone(), send.clone(), send.clone(), send.clone(), send.clone());
@@ -581,8 +578,14 @@ impl BrowserApp {
         let page_host = Arc::new(Mutex::new(host_of(url)));
         let nav_host = page_host.clone();
         let token = self.ipc_token.clone();
-        let built = WebViewBuilder::new_with_web_context(&mut self.web_context)
-            .with_url(if req.lazy { "about:blank" } else { url })
+        let first_load = if req.lazy { "about:blank" } else { url };
+        // WebKitGTK shares the `lb` protocol and download handlers across the whole context (a
+        // second registration fails), so there only the first webview registers them.
+        let register = cfg!(windows) || !self.lb_registered;
+        // WebKitGTK only enables favicons before the context loads anything: the first tab
+        // loads after `on_favicon` has run.
+        let defer_load = !cfg!(windows) && !self.lb_registered;
+        let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(bounds)
             .with_initialization_script(&self.key_script)
             .with_initialization_script(AD_SCRIPT)
@@ -591,8 +594,6 @@ impl BrowserApp {
             // A background tab mustn't take keyboard focus from the page being used.
             .with_focused(req.switch)
             .with_devtools(true)
-            .with_browser_extensions_enabled(true)
-            .with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history))
             .with_navigation_handler(move |u| {
                 *lock(&nav_host) = host_of(&u);
                 s_nav(Ev::Url(id, u));
@@ -607,15 +608,6 @@ impl BrowserApp {
                 PageLoadEvent::Started => s_load(Ev::Loading(id, true)),
                 PageLoadEvent::Finished => s_load(Ev::Loaded(id, url)),
             })
-            .with_download_started_handler(|_url, path| {
-                // Save into Downloads without overwriting an existing file.
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into());
-                let dir = platform::downloads_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                *path = store::unique_path(&dir, &name);
-                true
-            })
-            .with_download_completed_handler(move |url, path, ok| s_dl(Ev::Downloaded(url, path, ok)))
             .with_ipc_handler(move |req| {
                 let body = req.body();
                 let host = req.uri().host().unwrap_or("");
@@ -637,13 +629,33 @@ impl BrowserApp {
                     }
                     s_ipc(Ev::Act(a));
                 }
-            })
-            .build_as_child(frame);
+            });
+        if !defer_load {
+            builder = builder.with_url(first_load);
+        }
+        #[cfg(windows)]
+        {
+            builder = builder.with_browser_extensions_enabled(true);
+        }
+        if register {
+            builder = builder
+                .with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history))
+                .with_download_started_handler(|_url, path| {
+                    // Save into Downloads without overwriting an existing file.
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into());
+                    let dir = platform::downloads_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    *path = store::unique_path(&dir, &name);
+                    true
+                })
+                .with_download_completed_handler(move |url, path, ok| s_dl(Ev::Downloaded(url, path, ok)));
+        }
 
-        let webview = match built {
+        let webview = match builder.build_as_child(frame) {
             Ok(w) => w,
             Err(e) => return eprintln!("failed to create webview: {e}"),
         };
+        self.lb_registered = true;
         platform::install_blocker(&webview, page_host, self.adblock_off.clone());
         if !self.fullscreen {
             let page = self.page_rect(r.width(), r.height());
@@ -669,6 +681,12 @@ impl BrowserApp {
         platform::on_focus(&webview, move || s(Ev::Focus(id)));
         let s = send.clone();
         platform::on_fullscreen(&webview, move |on| s(Ev::Fullscreen(id, on)));
+        if !cfg!(windows) {
+            platform::set_zoom(&webview, 1.0); // applies the display scale (Linux)
+        }
+        if defer_load {
+            let _ = webview.load_url(first_load);
+        }
         if !self.ext_loaded {
             self.ext_loaded = true;
             extensions::load_all(&webview, self.ext_notify(ctx));
@@ -1238,10 +1256,16 @@ impl BrowserApp {
     }
 
     fn focus_chrome(&self, ctx: &egui::Context, id: egui::Id) {
+        self.release_page_focus();
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+
+    /// Take keyboard focus from the page back to our window, so typing reaches the toolbar.
+    fn release_page_focus(&self) {
         if let Some(wv) = self.active_wv() {
             let _ = wv.focus_parent();
         }
-        ctx.memory_mut(|m| m.request_focus(id));
+        platform::focus_window(self.main_window);
     }
 
     fn act(&mut self, a: Action, ctx: &egui::Context) {
@@ -1481,8 +1505,9 @@ impl BrowserApp {
         } else {
             "try { localStorage.removeItem('lb-adblock-off') } catch (_) {}; location.reload()"
         };
-        for t in self.tabs.iter().filter(|t| host_of(&t.url) == host) {
-            let _ = t.webview.evaluate_script(js);
+        // Each tab gets the new rules; this site's tabs reload once theirs are in place.
+        for t in &self.tabs {
+            platform::refresh_blocker(&t.webview, &self.adblock_off, (host_of(&t.url) == host).then_some(js));
         }
     }
 
@@ -1731,7 +1756,7 @@ impl BrowserApp {
         let (Some(wv), Some(p)) = (&self.panel, &self.panel_open) else { return };
         let rect = self.panel_rect(ctx, p);
         let ppp = ctx.pixels_per_point();
-        let _ = wv.set_bounds(Self::bounds(rect));
+        let _ = wv.set_bounds(platform::page_bounds(rect, ppp));
         platform::round_corners(wv, (rect.width() * ppp).round() as i32, (rect.height() * ppp).round() as i32, (12.0 * ppp).round() as i32);
     }
 
@@ -1786,15 +1811,14 @@ impl BrowserApp {
             let send = self.sender(ctx);
             let s_win = send.clone();
             let history = self.history.clone();
-            let built = WebViewBuilder::new_with_web_context(&mut self.web_context)
+            let register = cfg!(windows) || !self.lb_registered;
+            let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
                 .with_url(&url)
-                .with_bounds(Self::bounds(ERect::from_min_size(egui::Pos2::ZERO, size)))
+                .with_bounds(platform::page_bounds(ERect::from_min_size(egui::Pos2::ZERO, size), ctx.pixels_per_point()))
                 .with_initialization_script(PANEL_SCRIPT)
                 // Don't grab focus on creation: suggestions must keep it in the address bar
                 // (menus and popups are focused explicitly below).
                 .with_focused(false)
-                .with_browser_extensions_enabled(true)
-                .with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history))
                 .with_new_window_req_handler(move |u, _| {
                     s_win(Ev::NewTab(u));
                     s_win(Ev::PanelClose);
@@ -1814,10 +1838,22 @@ impl BrowserApp {
                     } else if let (Some(cmd), true) = (body.strip_prefix("menu:"), ours) {
                         send(Ev::MenuCmd(cmd.to_string()));
                     }
-                })
-                .build_as_child(frame);
-            match built {
-                Ok(wv) => self.panel = Some(wv),
+                });
+            #[cfg(windows)]
+            {
+                builder = builder.with_browser_extensions_enabled(true);
+            }
+            if register {
+                builder = builder.with_custom_protocol("lb".into(), move |_id, req| serve_local(req.uri().path(), &history));
+            }
+            match builder.build_as_child(frame) {
+                Ok(wv) => {
+                    if !cfg!(windows) {
+                        platform::set_zoom(&wv, 1.0); // applies the display scale (Linux)
+                    }
+                    self.lb_registered = true;
+                    self.panel = Some(wv);
+                }
                 Err(e) => {
                     eprintln!("failed to create panel: {e}");
                     self.panel_open = None;
@@ -2108,9 +2144,7 @@ impl BrowserApp {
             "newtab" => self.queue_tab(b.url),
             "rename" => {
                 self.bm_rename = Some((i, b.title, true));
-                if let Some(wv) = self.active_wv() {
-                    let _ = wv.focus_parent(); // typing goes to our window, not the page
-                }
+                self.release_page_focus(); // typing goes to our window, not the page
                 ctx.request_repaint();
             }
             "icon" => {
@@ -2737,6 +2771,12 @@ impl eframe::App for BrowserApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::pump();
         let ctx = ui.ctx().clone();
+        if !cfg!(windows) {
+            // Pages are painted by GTK, which only runs when we pump it: keep frames coming,
+            // quickly while something is loading or playing, slowly otherwise.
+            let busy = self.tabs.iter().any(|t| t.loading || t.audible);
+            ctx.request_repaint_after(std::time::Duration::from_millis(if busy { 16 } else { 250 }));
+        }
         if self.main_window.is_none() {
             self.main_window = platform::window_id(frame);
         }
@@ -2756,6 +2796,17 @@ impl eframe::App for BrowserApp {
 
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let ppp = ctx.pixels_per_point();
+        if platform::set_scale(ppp) {
+            // The display scale changed (Linux: it's part of each page's zoom).
+            for t in &self.tabs {
+                platform::set_zoom(&t.webview, t.zoom);
+            }
+            if let Some(p) = &self.panel {
+                platform::set_zoom(p, 1.0);
+            }
+            self.last_layout = None;
+            self.place_panel(&ctx);
+        }
         self.frame_pad = if maximized && !self.fullscreen {
             platform::maximized_overhang((96.0 * ppp).round() as u32) as f32 / ppp
         } else {
@@ -2833,9 +2884,7 @@ impl eframe::App for BrowserApp {
         // The webview keeps Win32 keyboard focus after you use the page, so clicking the chrome
         // must hand focus back to our window or typing in the address bar goes nowhere.
         if !self.fullscreen && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !page.contains(p))) {
-            if let Some(wv) = self.active_wv() {
-                let _ = wv.focus_parent();
-            }
+            self.release_page_focus();
         }
 
         // Only touch the webviews when the layout actually changed.
@@ -2851,7 +2900,7 @@ impl eframe::App for BrowserApp {
             let radius = if self.fullscreen { 0 } else { (PAGE_RADIUS * ppp).round() as i32 };
             for t in &self.tabs {
                 let rect = self.pane_of(t.id, page);
-                let _ = t.webview.set_bounds(Self::bounds(rect));
+                let _ = t.webview.set_bounds(platform::page_bounds(rect, ppp));
                 platform::round_corners(&t.webview, (rect.width() * ppp).round() as i32, (rect.height() * ppp).round() as i32, radius);
             }
             ctx.request_repaint();
@@ -3011,7 +3060,17 @@ fn main() -> eframe::Result {
     if let Some(at) = launch.at {
         viewport = viewport.with_position(at);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[cfg(target_os = "linux")]
+    {
+        // The pages are X11 child windows, so our window must be an X11 window too (XWayland
+        // on Wayland sessions).
+        options.event_loop_builder = Some(Box::new(|b| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            b.with_x11();
+        }));
+    }
     eframe::run_native(
         "LightBrowser",
         options,
