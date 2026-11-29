@@ -74,13 +74,15 @@ fn regex_escape(s: &str) -> String {
 /// The same block list as WebKit content-blocker rules (used by WebKitGTK on Linux), plus one
 /// "ignore the blocks above" rule per site where the user turned ad blocking off.
 pub fn content_blocker_json(off_sites: &[String]) -> String {
-    let host_re = |h: &str| format!("^https?://([^/]*\\.)?{}", regex_escape(h));
+    // Only real subdomain labels may precede the host (no `@`, `:`, `?`… tricks), then an
+    // optional port.
+    let host_re = |h: &str| format!("^https?://([a-z0-9-]+\\.)*{}(:[0-9]+)?", regex_escape(h));
     let block = |filter: String| serde_json::json!({ "trigger": { "url-filter": filter }, "action": { "type": "block" } });
-    let mut rules: Vec<serde_json::Value> = BLOCKED_HOSTS.iter().map(|h| block(format!("{}[:/]", host_re(h)))).collect();
-    rules.extend(BLOCKED_PATHS.iter().map(|(h, p)| block(format!("{}(:[0-9]+)?{}", host_re(h), regex_escape(p)))));
+    let mut rules: Vec<serde_json::Value> = BLOCKED_HOSTS.iter().map(|h| block(format!("{}/", host_re(h)))).collect();
+    rules.extend(BLOCKED_PATHS.iter().map(|(h, p)| block(format!("{}{}", host_re(h), regex_escape(p)))));
     rules.extend(off_sites.iter().map(|site| {
         serde_json::json!({
-            "trigger": { "url-filter": ".*", "if-top-url": [format!("{}[:/]", host_re(site))] },
+            "trigger": { "url-filter": ".*", "if-top-url": [format!("{}/", host_re(site))] },
             "action": { "type": "ignore-previous-rules" }
         })
     }));
@@ -99,7 +101,7 @@ mod tests {
         };
         let all = rules(&[]);
         assert_eq!(all.len(), BLOCKED_HOSTS.len() + BLOCKED_PATHS.len());
-        assert_eq!(all[0]["trigger"]["url-filter"], r"^https?://([^/]*\.)?doubleclick\.net[:/]");
+        assert_eq!(all[0]["trigger"]["url-filter"], r"^https?://([a-z0-9-]+\.)*doubleclick\.net(:[0-9]+)?/");
         assert_eq!(all[0]["action"]["type"], "block");
 
         // Review Focus 4: a site with blocking turned off gets one "ignore" rule, after the blocks.
@@ -107,7 +109,7 @@ mod tests {
         assert_eq!(with_off.len(), all.len() + 1);
         let last = with_off.last().unwrap();
         assert_eq!(last["action"]["type"], "ignore-previous-rules");
-        assert_eq!(last["trigger"]["if-top-url"][0], r"^https?://([^/]*\.)?example\.com[:/]");
+        assert_eq!(last["trigger"]["if-top-url"][0], r"^https?://([a-z0-9-]+\.)*example\.com(:[0-9]+)?/");
     }
 
     #[test]

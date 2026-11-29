@@ -19,9 +19,13 @@ macro_rules! local {
 /// Start of every address of ours (no trailing slash).
 pub const ORIGIN: &str = local!("");
 
-/// Is `url` one of our own pages?
+/// Is `url` one of our own pages? Compared part by part (not by prefix), so look-alikes such as
+/// `http://lb.localhost.evil.com/` or `http://lb.localhost@evil.com/` don't pass.
 pub fn is_local(url: &str) -> bool {
-    url.starts_with(ORIGIN)
+    let Ok(u) = url::Url::parse(url) else { return false };
+    let clean = u.username().is_empty() && u.password().is_none() && u.port().is_none();
+    let (scheme, host) = if cfg!(windows) { ("http", "lb.localhost") } else { ("lb", "localhost") };
+    clean && u.scheme() == scheme && u.host_str() == Some(host)
 }
 
 /// Did a request (IPC message, page load) come from one of our pages? WebView2 serves them on
@@ -52,6 +56,11 @@ mod tests {
     #[test]
     fn local_urls() {
         assert!(is_local(&format!("{ORIGIN}/history")));
+        assert!(is_local(&format!("{ORIGIN}/")));
         assert!(!is_local("https://example.com/"));
+        // Look-alikes must not pass as our pages (they'd get a blank address bar).
+        assert!(!is_local(&format!("{ORIGIN}.evil.com/")));
+        assert!(!is_local(&format!("{ORIGIN}@evil.com/")));
+        assert!(!is_local(&format!("{ORIGIN}:8080/")));
     }
 }
