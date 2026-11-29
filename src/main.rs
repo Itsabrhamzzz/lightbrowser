@@ -2844,14 +2844,8 @@ impl eframe::App for BrowserApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        platform::pump();
         let ctx = ui.ctx().clone();
-        if !cfg!(windows) {
-            // Pages are painted by GTK, which only runs when we pump it: keep frames coming,
-            // quickly while something is loading or playing, slowly otherwise.
-            let busy = self.tabs.iter().any(|t| t.loading || t.audible);
-            ctx.request_repaint_after(std::time::Duration::from_millis(if busy { 16 } else { 250 }));
-        }
+        platform::pump(&ctx);
         if self.main_window.is_none() {
             self.main_window = platform::window_id(frame);
         }

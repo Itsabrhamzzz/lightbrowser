@@ -11,7 +11,7 @@ pub const FEATURES: Features = Features { extensions: true, pip: true, tear_off:
 pub fn init() {}
 
 /// Called every frame (WebView2 runs on our own message loop; nothing to pump).
-pub fn pump() {}
+pub fn pump(_ctx: &eframe::egui::Context) {}
 
 /// Open a file with its default app, or show it selected in Explorer (`reveal`).
 pub fn open_path(path: &Path, reveal: bool) {

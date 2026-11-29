@@ -32,10 +32,116 @@ pub fn init() {
     }
 }
 
-/// Run pending GTK work (page painting, network callbacks, signals). Called every frame.
-pub fn pump() {
-    while gtk::events_pending() {
+/// Most GTK events handled per frame, so a source that's always ready can't freeze the toolbar.
+const PUMP_MAX: u32 = 200;
+
+/// Run pending GTK work (page painting, input to pages, network callbacks, signals). Called every
+/// frame. GTK only runs here, so a helper thread watches what GLib waits on (its file descriptors
+/// and next timer) and wakes egui when there's work: pages stay live, and nothing repaints while
+/// nothing happens.
+pub fn pump(ctx: &eframe::egui::Context) {
+    let mut n = 0;
+    while n < PUMP_MAX && gtk::events_pending() {
         gtk::main_iteration_do(false);
+        n += 1;
+    }
+    if n == PUMP_MAX {
+        ctx.request_repaint(); // more to do next frame
+        return;
+    }
+    let Some(set) = glib_wait_set() else { return };
+    WAKER.with(|w| {
+        let mut w = w.borrow_mut();
+        let Some(w) = w.get_or_insert_with(|| Waker::start(ctx.clone())) else { return };
+        if w.tx.send(set).is_ok() {
+            use std::io::Write;
+            let _ = (&w.interrupt).write(&[1]); // stop waiting on the old set
+        }
+    });
+}
+
+use gtk::glib::ffi::GPollFD;
+
+/// What GLib would wait on right now: its file descriptors and the timeout until its next timer
+/// (ms, -1 = none).
+fn glib_wait_set() -> Option<(Vec<GPollFD>, i32)> {
+    use gtk::glib::ffi::*;
+    // SAFETY: the default context is owned by this (the GTK) thread; acquire/release bracket the
+    // prepare + query, as GLib's own loop does before polling.
+    unsafe {
+        let mc = g_main_context_default();
+        if g_main_context_acquire(mc) == 0 {
+            return None;
+        }
+        let mut priority = 0;
+        g_main_context_prepare(mc, &mut priority);
+        let mut fds = vec![GPollFD { fd: 0, events: 0, revents: 0 }; 32];
+        let mut timeout = -1;
+        let mut n = g_main_context_query(mc, priority, &mut timeout, fds.as_mut_ptr(), fds.len() as i32);
+        if n as usize > fds.len() {
+            fds.resize(n as usize, GPollFD { fd: 0, events: 0, revents: 0 });
+            timeout = -1;
+            n = g_main_context_query(mc, priority, &mut timeout, fds.as_mut_ptr(), fds.len() as i32);
+        }
+        g_main_context_release(mc);
+        fds.truncate(n.max(0) as usize);
+        Some((fds, timeout))
+    }
+}
+
+/// The helper thread that waits on GLib's behalf.
+struct Waker {
+    tx: std::sync::mpsc::Sender<(Vec<GPollFD>, i32)>,
+    /// Written to after sending a new set, to end a wait on the previous one.
+    interrupt: std::os::unix::net::UnixStream,
+}
+
+thread_local! {
+    static WAKER: RefCell<Option<Option<Waker>>> = const { RefCell::new(None) };
+}
+
+impl Waker {
+    fn start(ctx: eframe::egui::Context) -> Option<Waker> {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let (interrupt, wake) = std::os::unix::net::UnixStream::pair().ok()?;
+        interrupt.set_nonblocking(true).ok()?;
+        wake.set_nonblocking(true).ok()?;
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<GPollFD>, i32)>();
+        std::thread::Builder::new()
+            .name("glib-waker".into())
+            .spawn(move || {
+                let mut current = None;
+                loop {
+                    if current.is_none() {
+                        match rx.recv() {
+                            Ok(set) => current = Some(set),
+                            Err(_) => return,
+                        }
+                    }
+                    while let Ok(newer) = rx.try_recv() {
+                        current = Some(newer);
+                    }
+                    // Interrupts sent so far belong to sets already taken.
+                    let mut buf = [0u8; 64];
+                    while matches!((&wake).read(&mut buf), Ok(n) if n > 0) {}
+                    let Some((fds, timeout)) = &current else { continue };
+                    let mut fds = fds.clone();
+                    fds.push(GPollFD { fd: wake.as_raw_fd(), events: gtk::glib::ffi::G_IO_IN as u16, revents: 0 });
+                    // SAFETY: `fds` is a valid array of `len` entries for the duration of the call.
+                    let ready = unsafe { gtk::glib::ffi::g_poll(fds.as_mut_ptr(), fds.len() as u32, *timeout) };
+                    let glib_ready = fds[..fds.len() - 1].iter().any(|f| f.revents != 0);
+                    if ready > 0 && !glib_ready {
+                        continue; // only interrupted: a newer set is waiting
+                    }
+                    // GLib has work (or its timer is due): run a frame, which pumps GTK and sends
+                    // the next set.
+                    ctx.request_repaint();
+                    current = None;
+                }
+            })
+            .ok()?;
+        Some(Waker { tx, interrupt })
     }
 }
 
