@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-eframe = "0.37.0"
+# OpenGL renderer: the default wgpu renderer costs ~240 MB extra in our process (measured).
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "glow", "wayland", "x11"] }
+# Same winit eframe uses, with its default features (eframe's own default enables them).
+winit = "0.30.13"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 resvg = { version = "0.50", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -16,7 +19,7 @@ zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev.package."*"]
 opt-level = 3

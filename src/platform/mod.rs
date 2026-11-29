@@ -23,3 +23,16 @@ pub struct Features {
     /// The engine plays DRM-protected video (Netflix, Spotify…).
     pub drm: bool,
 }
+
+/// Split-view drag preview: only drawn natively on Windows; elsewhere the divider just moves live.
+#[cfg(not(windows))]
+pub fn window_id(_window: &impl wry::raw_window_handle::HasWindowHandle) -> Option<isize> {
+    None
+}
+#[cfg(not(windows))]
+pub fn split_preview(_parent: isize, _rect: Option<[i32; 4]>, _color: [u8; 3]) {}
+
+#[cfg(not(windows))]
+pub fn set_background(_wv: &wry::WebView, _background: bool) {}
+#[cfg(not(windows))]
+pub fn try_suspend(_wv: &wry::WebView) {}

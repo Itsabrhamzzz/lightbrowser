@@ -164,6 +164,13 @@ struct Tab {
     muted: bool,
     /// Pinned tabs are icon-only and always come first.
     pinned: bool,
+    /// Restored but not loaded yet: the webview shows a blank page and `url` is where it goes
+    /// the first time the tab is shown.
+    lazy: bool,
+    /// When the tab was last hidden (None while shown).
+    hidden_since: Option<std::time::Instant>,
+    /// Suspended by us after being hidden a while (WebView2 resumes it when shown).
+    suspended: bool,
 }
 
 /// A tab waiting to be opened (next frame, when the window frame is available).
@@ -173,11 +180,13 @@ struct NewTab {
     at: Option<usize>,
     /// Switch to it; `false` opens it in the background (a page opened it while a split shows).
     switch: bool,
+    /// Don't load it until it's first shown (restored tabs).
+    lazy: bool,
 }
 
 impl NewTab {
     fn new(url: impl Into<String>) -> Self {
-        Self { url: url.into(), at: None, switch: true }
+        Self { url: url.into(), at: None, switch: true, lazy: false }
     }
 }
 
@@ -276,6 +285,11 @@ struct BrowserApp {
     find: Option<FindBar>,
     toast: Option<Toast>,
     installed_accent: String,
+    /// Native handle of the main window (for overlays above the pages).
+    main_window: Option<isize>,
+    /// Divider position (ratio) while the split divider is being dragged.
+    split_drag: Option<f32>,
+    split_preview_shown: bool,
     panel: Option<WebView>,
     panel_open: Option<OpenPanel>,
     panel_req: Option<(PanelKind, Anchor)>,
@@ -449,7 +463,8 @@ impl BrowserApp {
         let (pending, restore_active) = if let Some(url) = &launch.url {
             (vec![NewTab::new(url)], None)
         } else if settings.restore_session && !session.tabs.is_empty() {
-            (session.tabs.iter().map(NewTab::new).collect(), Some(session.active))
+            // Open in the background and unloaded; only the tab shown at the end loads its page.
+            (session.tabs.iter().map(|u| NewTab { lazy: true, switch: false, ..NewTab::new(u) }).collect(), Some(session.active))
         } else {
             (vec![NewTab::new(HOME)], None)
         };
@@ -488,6 +503,9 @@ impl BrowserApp {
             find: None,
             toast: None,
             installed_accent: String::new(),
+            main_window: None,
+            split_drag: None,
+            split_preview_shown: false,
             panel: None,
             panel_open: None,
             panel_req: None,
@@ -564,7 +582,7 @@ impl BrowserApp {
         let nav_host = page_host.clone();
         let token = self.ipc_token.clone();
         let built = WebViewBuilder::new_with_web_context(&mut self.web_context)
-            .with_url(url)
+            .with_url(if req.lazy { "about:blank" } else { url })
             .with_bounds(bounds)
             .with_initialization_script(&self.key_script)
             .with_initialization_script(AD_SCRIPT)
@@ -664,7 +682,7 @@ impl BrowserApp {
             webview,
             title: String::new(),
             url: url.into(),
-            loading: true,
+            loading: !req.lazy,
             can_back: false,
             can_fwd: false,
             favicon: None,
@@ -672,6 +690,9 @@ impl BrowserApp {
             audible: false,
             muted: false,
             pinned: false,
+            lazy: req.lazy,
+            hidden_since: None,
+            suspended: false,
         });
         if !req.switch {
             // Opened in the background: the same tab stays active (it may have shifted right).
@@ -723,7 +744,7 @@ impl BrowserApp {
     /// switched to.
     fn queue_tab(&mut self, url: impl Into<String>) {
         let at = self.shown_split().map(|_| self.split_insert_index());
-        self.pending.push(NewTab { url: url.into(), at, switch: true });
+        self.pending.push(NewTab { url: url.into(), at, switch: true, lazy: false });
     }
 
     /// Queue a tab a page opened: while a split shows, it opens in the background after the split
@@ -731,7 +752,7 @@ impl BrowserApp {
     fn queue_from_page(&mut self, url: String) {
         let shown = self.shown_split().is_some();
         let at = shown.then(|| self.split_insert_index());
-        self.pending.push(NewTab { url, at, switch: !shown });
+        self.pending.push(NewTab { url, at, switch: !shown, lazy: false });
     }
 
     fn split_insert_index(&self) -> usize {
@@ -740,12 +761,49 @@ impl BrowserApp {
     }
 
     /// Show the active tab — and its split partner, if it has one — and hide every other tab.
-    fn show_active(&self) {
+    fn show_active(&mut self) {
         let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
         let fullscreen = self.fullscreen_tab.filter(|_| self.fullscreen);
         let shown = split::visible(&ids, &self.splits, self.active, fullscreen);
-        for t in &self.tabs {
-            let _ = t.webview.set_visible(shown.contains(&t.id));
+        for t in &mut self.tabs {
+            let on = shown.contains(&t.id);
+            let _ = t.webview.set_visible(on);
+            if on {
+                if t.lazy {
+                    // First time this restored tab is shown: load its page now.
+                    t.lazy = false;
+                    t.loading = true;
+                    let _ = t.webview.load_url(&t.url);
+                }
+                if t.hidden_since.take().is_some() {
+                    platform::set_background(&t.webview, false);
+                }
+                t.suspended = false;
+            }
+        }
+    }
+
+    /// Hidden tabs: lower their memory right away, and suspend them after a while.
+    fn rest_background_tabs(&mut self) {
+        const SUSPEND_AFTER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let fullscreen = self.fullscreen_tab.filter(|_| self.fullscreen);
+        let shown = split::visible(&ids, &self.splits, self.active, fullscreen);
+        for t in &mut self.tabs {
+            if shown.contains(&t.id) {
+                continue;
+            }
+            match t.hidden_since {
+                None => {
+                    t.hidden_since = Some(std::time::Instant::now());
+                    platform::set_background(&t.webview, true);
+                }
+                Some(since) if !t.suspended && !t.lazy && !t.audible && since.elapsed() >= SUSPEND_AFTER => {
+                    platform::try_suspend(&t.webview);
+                    t.suspended = true;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -772,19 +830,56 @@ impl BrowserApp {
         if hot {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
-        let grip = ERect::from_center_size(gap.center(), Vec2::new(4.0, 36.0));
-        p.rect_filled(grip, CornerRadius::same(2), if hot { pal.accent } else { pal.border });
+        if self.split_drag.is_none() {
+            let grip = ERect::from_center_size(gap.center(), Vec2::new(4.0, 36.0));
+            p.rect_filled(grip, CornerRadius::same(2), if hot { pal.accent } else { pal.border });
+        }
+        // While dragging, the pages stay put and a preview bar shows where the divider will land;
+        // both pages resize once, on release (live resizing makes WebView2 lag and flicker).
         let new_ratio = if resp.double_clicked() {
             Some(split::DEFAULT_RATIO)
         } else if resp.dragged() {
-            resp.interact_pointer_pos()
-                .map(|pos| split::clamp_ratio((pos.x - page.left() - split::GAP / 2.0) / (page.width() - split::GAP), page.width()))
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let ratio = split::clamp_ratio((pos.x - page.left() - split::GAP / 2.0) / (page.width() - split::GAP), page.width());
+                self.split_drag = Some(ratio);
+                let (pl, pr) = split::pane_rects(page, ratio);
+                let bar = ERect::from_center_size(
+                    egui::pos2((pl.right() + pr.left()) / 2.0, pl.center().y),
+                    Vec2::new(4.0, pl.height() - 24.0),
+                );
+                self.show_split_preview(ui.ctx(), Some(bar), pal);
+            }
+            None
+        } else if resp.drag_stopped() {
+            self.split_drag.take()
         } else {
             None
         };
+        if !resp.dragged() && self.split_drag.is_none() {
+            self.show_split_preview(ui.ctx(), None, pal);
+        }
         if let (Some(ratio), Some(k)) = (new_ratio, split::find(&self.splits, s.left)) {
             self.splits[k].ratio = ratio;
         }
+    }
+
+    /// Show (in points) or hide the native divider-preview bar above the pages.
+    fn show_split_preview(&mut self, ctx: &egui::Context, bar: Option<ERect>, pal: &Palette) {
+        let Some(parent) = self.main_window else { return };
+        if bar.is_none() && !self.split_preview_shown {
+            return;
+        }
+        let ppp = ctx.pixels_per_point();
+        let rect = bar.map(|b| {
+            [
+                (b.left() * ppp).round() as i32,
+                (b.top() * ppp).round() as i32,
+                (b.width() * ppp).round().max(2.0) as i32,
+                (b.height() * ppp).round().max(2.0) as i32,
+            ]
+        });
+        platform::split_preview(parent, rect, [pal.accent.r(), pal.accent.g(), pal.accent.b()]);
+        self.split_preview_shown = bar.is_some();
     }
 
     /// The pair the active tab belongs to, if any.
@@ -1427,7 +1522,7 @@ impl BrowserApp {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 Ev::Title(id, t) => {
-                    if let Some(tab) = tab_mut(&mut self.tabs, id) {
+                    if let Some(tab) = tab_mut(&mut self.tabs, id).filter(|t| !t.lazy) {
                         if store::set_history_title(&mut lock(&self.history), &tab.url, &t) {
                             self.history_dirty = true;
                         }
@@ -1435,7 +1530,7 @@ impl BrowserApp {
                     }
                 }
                 Ev::Loaded(id, url) => {
-                    if let Some(tab) = tab_mut(&mut self.tabs, id) {
+                    if let Some(tab) = tab_mut(&mut self.tabs, id).filter(|t| !t.lazy) {
                         tab.loading = false;
                         if !url.is_empty() {
                             tab.url = url;
@@ -1452,12 +1547,12 @@ impl BrowserApp {
                 }
                 Ev::MenuCmd(c) => self.menu_cmd(&c, ctx),
                 Ev::Url(id, u) => {
-                    if let Some(tab) = tab_mut(&mut self.tabs, id) {
+                    if let Some(tab) = tab_mut(&mut self.tabs, id).filter(|t| !t.lazy) {
                         tab.url = u;
                     }
                 }
                 Ev::Loading(id, l) => {
-                    if let Some(tab) = tab_mut(&mut self.tabs, id) {
+                    if let Some(tab) = tab_mut(&mut self.tabs, id).filter(|t| !t.lazy) {
                         tab.loading = l;
                     }
                 }
@@ -2164,13 +2259,13 @@ impl BrowserApp {
                 todo = Some(Do::Menu(i, rect.left()));
             }
             if !resp.dragged() {
-                resp.on_hover_text(format!("{title}\n{}", b.url));
+                chrome::tip(resp, format!("{title}\n{}", b.url));
             }
         }
 
         if shown < self.bookmarks.len() {
             let r = ERect::from_min_size(egui::pos2(area.left() + limit + gap, y - h / 2.0), Vec2::new(more_w, h));
-            let resp = ui.interact(r, egui::Id::unique("bm-more"), egui::Sense::click()).on_hover_text("More bookmarks");
+            let resp = chrome::tip(ui.interact(r, egui::Id::unique("bm-more"), egui::Sense::click()), "More bookmarks");
             if resp.hovered() {
                 p.rect_filled(r, CornerRadius::same(8), pal.hover);
             }
@@ -2479,7 +2574,7 @@ impl BrowserApp {
                 let off = !host.is_empty() && self.settings.adblock_off.contains(&host);
                 let r = ERect::from_center_size(egui::pos2(x - 12.0, pill.center().y), Vec2::splat(24.0));
                 let hint = if off { format!("Ad blocking is off for {host}") } else { format!("Ad blocking is on for {host}") };
-                let resp = ui.interact(r, egui::Id::unique("adblock-shield"), egui::Sense::click()).on_hover_text(hint);
+                let resp = chrome::tip(ui.interact(r, egui::Id::unique("adblock-shield"), egui::Sense::click()), hint);
                 if resp.hovered() {
                     p.rect_filled(r, CornerRadius::same(7), pal.hover);
                 }
@@ -2492,7 +2587,7 @@ impl BrowserApp {
             }
             if zoom_w > 0.0 {
                 let r = ERect::from_center_size(egui::pos2(x - zoom_w / 2.0, pill.center().y), Vec2::new(zoom_w - 6.0, 22.0));
-                let resp = ui.interact(r, egui::Id::unique("zoom-badge"), egui::Sense::click()).on_hover_text("Reset zoom (Ctrl+0)");
+                let resp = chrome::tip(ui.interact(r, egui::Id::unique("zoom-badge"), egui::Sense::click()), "Reset zoom (Ctrl+0)");
                 p.rect_filled(r, CornerRadius::same(11), if resp.hovered() { pal.accent.gamma_multiply(0.35) } else { pal.accent.gamma_multiply(0.2) });
                 p.text(r.center(), Align2::CENTER_CENTER, format!("{:.0}%", zoom * 100.0), FontId::proportional(11.5), pal.text);
                 if resp.clicked() {
@@ -2642,6 +2737,9 @@ impl eframe::App for BrowserApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::pump();
         let ctx = ui.ctx().clone();
+        if self.main_window.is_none() {
+            self.main_window = platform::window_id(frame);
+        }
         let now = ctx.input(|i| i.time);
 
         // Theme: install the palette when the accent changes; tint the title bar to match.
@@ -2692,6 +2790,11 @@ impl eframe::App for BrowserApp {
             self.show_active(); // `select` does nothing if that tab is already active
         }
         self.save_session_if_changed();
+        self.rest_background_tabs();
+        if self.tabs.iter().any(|t| t.hidden_since.is_some() && !t.suspended && !t.lazy && !t.audible) {
+            // Wake up now and then so long-hidden tabs get suspended even when nothing else happens.
+            ctx.request_repaint_after(std::time::Duration::from_secs(30));
+        }
         self.update_window_title(&ctx);
         if let Some(at) = self.sug_close_at {
             if now >= at {
@@ -2783,6 +2886,8 @@ impl eframe::App for BrowserApp {
         match self.shown_split() {
             Some(s) => self.draw_split_chrome(ui, &pal, page, s),
             None => {
+                self.split_drag = None;
+                self.show_split_preview(&ctx, None, &pal);
                 ui.painter().add(pal.card_shadow().as_shape(page, radius));
             }
         }

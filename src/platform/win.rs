@@ -384,3 +384,114 @@ pub fn maximized_overhang(dpi: u32) -> i32 {
     use windows::Win32::UI::WindowsAndMessaging::{SM_CXPADDEDBORDER, SM_CYSIZEFRAME};
     unsafe { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) }
 }
+
+/// The native handle of our main window (for child overlays like the split preview).
+pub fn window_id(window: &impl wry::raw_window_handle::HasWindowHandle) -> Option<isize> {
+    use wry::raw_window_handle::RawWindowHandle;
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+thread_local! {
+    static SPLIT_PREVIEW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Mouse clicks fall through the preview bar to whatever is under it.
+unsafe extern "system" fn preview_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wp: windows::Win32::Foundation::WPARAM,
+    lp: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, HTTRANSPARENT, WM_NCHITTEST};
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Show the split-view divider preview at `rect` (x, y, w, h in physical pixels of the main
+/// window's client area), or hide it with `None`. It's a tiny borderless popup owned by the main
+/// window: WebView2 paints over sibling child windows regardless of z-order, but an owned popup is
+/// always composited above its owner. It never activates and the mouse passes through it.
+pub fn split_preview(parent: isize, rect: Option<[i32; 4]>, color: [u8; 3]) {
+    use windows::core::w;
+    use windows::Win32::Foundation::{COLORREF, HWND, POINT};
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, InvalidateRect, SetWindowRgn};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    let mut hwnd = HWND(SPLIT_PREVIEW.with(|c| c.get()) as *mut _);
+    unsafe {
+        let Some([cx, cy, w, h]) = rect else {
+            if !hwnd.is_invalid() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            return;
+        };
+        // Client coordinates -> screen coordinates (the popup lives in screen space).
+        let mut origin = POINT { x: cx, y: cy };
+        let _ = ClientToScreen(HWND(parent as *mut _), &mut origin);
+        let (x, y) = (origin.x, origin.y);
+        let brush = CreateSolidBrush(COLORREF(u32::from(color[0]) | u32::from(color[1]) << 8 | u32::from(color[2]) << 16));
+        if hwnd.is_invalid() {
+            let Ok(module) = GetModuleHandleW(None) else { return };
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(preview_proc),
+                hInstance: module.into(),
+                lpszClassName: w!("LightBrowserSplitPreview"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let Ok(created) = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+                w!("LightBrowserSplitPreview"),
+                None,
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                Some(HWND(parent as *mut _)),
+                None,
+                Some(module.into()),
+                None,
+            ) else {
+                return;
+            };
+            hwnd = created;
+            // Layered + transparent makes the popup click-through; keep it fully opaque.
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            SPLIT_PREVIEW.with(|c| c.set(hwnd.0 as isize));
+        }
+        // Swap in the current accent colour (the old brush is ours to free).
+        let old = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush.0 as isize);
+        if old != 0 {
+            let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(old as *mut _));
+        }
+        let r = (w.min(h) / 2).max(1);
+        SetWindowRgn(hwnd, Some(CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2)), false);
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER);
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+}
+
+/// Hidden tabs ask WebView2 to keep their memory low; shown tabs go back to normal.
+pub fn set_background(wv: &WebView, background: bool) {
+    let level = if background { wry::MemoryUsageLevel::Low } else { wry::MemoryUsageLevel::Normal };
+    let _ = wv.set_memory_usage_level(level);
+}
+
+/// Suspend a hidden tab's page (frees most of its memory and stops its scripts). WebView2 refuses
+/// when the page can't be suspended (e.g. it's playing audio) and resumes it when it's shown again.
+pub fn try_suspend(wv: &WebView) {
+    if let Ok(core) = wv.webview().cast::<ICoreWebView2_3>() {
+        let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe {
+            let _ = core.TrySuspend(&done);
+        }
+    }
+}

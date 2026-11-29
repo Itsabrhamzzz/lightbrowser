@@ -110,6 +110,22 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
+/// Hover text for toolbar widgets. The page is a separate native window that egui can't draw
+/// over, so a tooltip shown below a toolbar button would be hidden behind it: prefer placing it
+/// above (or beside), and only fall back to below when there's no room (the top row).
+pub fn tip(resp: egui::Response, text: impl Into<egui::WidgetText>) -> egui::Response {
+    use egui::RectAlign as A;
+    const PLACES: [A; 7] = [A::TOP, A::TOP_END, A::TOP_START, A::LEFT, A::RIGHT, A::BOTTOM, A::BOTTOM_START];
+    let text = text.into();
+    let mut t = egui::Tooltip::for_enabled(&resp);
+    t.popup = t.popup.align(A::TOP).align_alternatives(&PLACES);
+    t.show(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.label(text);
+    });
+    resp
+}
+
 /// Square button with a painted icon and a soft rounded hover. Disabled buttons are dimmed and
 /// never report clicks.
 pub fn icon_button(ui: &mut egui::Ui, pal: &Palette, icon: Icon, hint: &str, enabled: bool) -> egui::Response {
@@ -121,7 +137,7 @@ pub fn icon_button(ui: &mut egui::Ui, pal: &Palette, icon: Icon, hint: &str, ena
     }
     let color = if enabled { pal.text } else { pal.muted.gamma_multiply(0.55) };
     paint_icon(ui.painter(), rect, icon, color);
-    resp.on_hover_text(hint)
+    tip(resp, hint)
 }
 
 /// Square toolbar button showing an image (a pinned extension's icon), or a dot without one.
@@ -141,7 +157,7 @@ pub fn image_button(ui: &mut egui::Ui, pal: &Palette, tex: Option<&TextureHandle
             ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, letter, FontId::proportional(11.0), pal.text);
         }
     }
-    resp.on_hover_text(hint)
+    tip(resp, hint)
 }
 
 /// Bookmark star; filled with the accent colour when the page is bookmarked.
@@ -152,7 +168,7 @@ pub fn star_button(ui: &mut egui::Ui, pal: &Palette, filled: bool) -> egui::Resp
     }
     let (icon, color) = if filled { (Icon::StarFilled, pal.accent) } else { (Icon::Star, pal.muted) };
     paint_icon(ui.painter(), rect, icon, color);
-    resp.on_hover_text(if filled { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" })
+    tip(resp, if filled { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" })
 }
 
 /// A rotating 270° arc.
@@ -193,13 +209,13 @@ pub fn window_button(ui: &mut egui::Ui, pal: &Palette, kind: WinBtn) -> egui::Re
         WinBtn::Close => Icon::WindowClose,
     };
     paint_icon(p, rect, icon, color);
-    let tip = match kind {
+    let tip_text = match kind {
         WinBtn::Minimize => "Minimize",
         WinBtn::Maximize => "Maximize",
         WinBtn::Restore => "Restore down",
         WinBtn::Close => "Close",
     };
-    resp.on_hover_text(tip)
+    tip(resp, tip_text)
 }
 
 pub struct TabView<'a> {
