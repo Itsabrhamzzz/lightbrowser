@@ -23,6 +23,13 @@ sudo pacman -S --needed webkit2gtk-4.1 gtk3 gst-plugins-good gst-plugins-bad gst
 ./uninstall.sh         # remove it (add --remove-data to delete your browsing data too)
 ```
 
+On Arch-based distros you can install it as a pacman package instead (dependencies are pulled
+in automatically; remove it with `pacman -R lightbrowser-git`):
+
+```sh
+cd packaging/arch && makepkg -si
+```
+
 (On Debian / Ubuntu the build packages are `libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev`.)
 
 LightBrowser runs as an X11 window, so on Wayland desktops it uses XWayland. Data lives in

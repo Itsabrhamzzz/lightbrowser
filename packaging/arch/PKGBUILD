@@ -1,0 +1,59 @@
+# Arch Linux package for LightBrowser, built from the latest commit on GitHub.
+#   makepkg -si      build and install (pacman pulls in the dependencies)
+#   pacman -R lightbrowser-git      remove it
+# Maintainer: Itsabrhamzzz
+
+pkgname=lightbrowser-git
+_pkgname=lightbrowser
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='A light web browser: an egui toolbar and tabs around WebKitGTK'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Itsabrhamzzz/lightbrowser'
+license=('unknown') # the project has no license yet
+depends=(
+  'webkit2gtk-4.1' 'gtk3' 'glib2' 'cairo' 'libsoup3'
+  # Video and audio codecs for WebKit's GStreamer backend.
+  'gst-plugins-good' 'gst-plugins-bad' 'gst-libav'
+  # Loaded at runtime by the window toolkit (X11 window, OpenGL drawing).
+  'libx11' 'libxcursor' 'libxi' 'libxrandr' 'libxkbcommon-x11' 'libglvnd'
+)
+makedepends=('cargo' 'git')
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+source=("$_pkgname::git+https://github.com/Itsabrhamzzz/lightbrowser.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  local version
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen
+}
+
+package() {
+  cd "$_pkgname"
+  install -Dm755 target/release/lightbrowser "$pkgdir/usr/bin/lightbrowser"
+  install -Dm644 packaging/linux/lightbrowser.desktop "$pkgdir/usr/share/applications/lightbrowser.desktop"
+  install -Dm644 assets/icon-256.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/lightbrowser.png"
+}
