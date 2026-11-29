@@ -203,8 +203,8 @@ struct Blocker {
     /// The per-site exceptions the current (or compiling) rules were built for.
     off: Vec<String>,
     filter: Option<Filter>,
-    /// Tabs waiting for the rules that are compiling now, with a script to run once they're in.
-    waiting: Vec<(webkit2gtk::WebView, Option<&'static str>)>,
+    /// Tabs waiting for the rules that are compiling now, with what to do once they're in.
+    waiting: Vec<(webkit2gtk::WebView, Then)>,
 }
 
 /// An owned `WebKitUserContentFilter` (a boxed type the safe bindings don't wrap).
@@ -221,16 +221,27 @@ thread_local! {
     static BLOCKER: RefCell<Blocker> = const { RefCell::new(Blocker { off: Vec::new(), filter: None, waiting: Vec::new() }) };
 }
 
-/// Put `filter` (if any) in place of the tab's current rules, then run `then_run`.
-fn apply_filter(wk: &webkit2gtk::WebView, filter: Option<&Filter>, then_run: Option<&'static str>) {
+/// What a tab does once it has the current rules.
+enum Then {
+    Nothing,
+    /// Run a script (e.g. a reload after the shield was toggled).
+    Run(&'static str),
+    /// Load the tab's first page.
+    Load(String),
+}
+
+/// Put `filter` (if any) in place of the tab's current rules, then do `then`.
+fn apply_filter(wk: &webkit2gtk::WebView, filter: Option<&Filter>, then: Then) {
     if let (Some(ucm), Some(filter)) = (wk.user_content_manager(), filter) {
         ucm.remove_all_filters();
         let raw: *mut webkit2gtk_sys::WebKitUserContentManager = ucm.to_glib_none().0;
         // SAFETY: both pointers are live; the manager takes its own reference to the filter.
         unsafe { webkit2gtk_sys::webkit_user_content_manager_add_filter(raw, filter.0) }
     }
-    if let Some(js) = then_run {
-        wk.evaluate_javascript(js, None, None, None::<&gtk::gio::Cancellable>, |_| {});
+    match then {
+        Then::Nothing => {}
+        Then::Run(js) => wk.evaluate_javascript(js, None, None, None::<&gtk::gio::Cancellable>, |_| {}),
+        Then::Load(url) => wk.load_uri(&url),
     }
 }
 
@@ -244,6 +255,7 @@ pub fn install_blocker(wv: &WebView, _page_host: std::sync::Arc<std::sync::Mutex
 /// changed), then run `then_run` (e.g. a reload, so the page loads under the new rules).
 pub fn refresh_blocker(wv: &WebView, off: &AdblockOff, then_run: Option<&'static str>) {
     let wk = wv.webview();
+    let then_run = then_run.map_or(Then::Nothing, Then::Run);
     let mut sites: Vec<String> = off.read().map(|s| s.iter().cloned().collect()).unwrap_or_default();
     sites.sort();
     BLOCKER.with(|b| {
@@ -307,10 +319,24 @@ unsafe extern "C" fn saved(
         }
         // On a failed compile the tabs keep their old rules but still run their scripts.
         let filter = filter.or(b.filter.take());
-        for (wk, then_run) in std::mem::take(&mut b.waiting) {
-            apply_filter(&wk, filter.as_ref(), then_run);
+        for (wk, then) in std::mem::take(&mut b.waiting) {
+            apply_filter(&wk, filter.as_ref(), then);
         }
         b.filter = filter;
+    });
+}
+
+/// Load a new tab's first page once it has the ad-block rules (they compile asynchronously when
+/// the browser starts or the per-site list changes), so pages never load unblocked.
+pub fn load_after_blocker(wv: &WebView, url: &str) {
+    let wk = wv.webview();
+    BLOCKER.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.waiting.iter().any(|(w, _)| *w == wk) {
+            b.waiting.push((wk, Then::Load(url.to_string())));
+        } else {
+            wk.load_uri(url);
+        }
     });
 }
 
@@ -325,9 +351,10 @@ pub fn on_history(wv: &WebView, notify: impl Fn(bool, bool) + 'static) {
     wk.connect_load_changed(move |w, _| notify(w.can_go_back(), w.can_go_forward()));
 }
 
-/// Report when this tab's page gets keyboard focus.
+/// Report when this tab's page is clicked (iframes included). Not GTK's focus-in: under X11 the
+/// page's window also gets that when the pointer merely moves over it.
 pub fn on_focus(wv: &WebView, notify: impl Fn() + 'static) {
-    wv.webview().connect_focus_in_event(move |_, _| {
+    wv.webview().connect_button_press_event(move |_, _| {
         notify();
         gtk::glib::Propagation::Proceed
     });

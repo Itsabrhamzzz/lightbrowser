@@ -55,6 +55,11 @@ pub fn page_bounds(rect: eframe::egui::Rect, _ppp: f32) -> wry::Rect {
     }
 }
 
+/// The request filter is in place as soon as the tab exists.
+pub fn load_after_blocker(wv: &WebView, url: &str) {
+    let _ = wv.load_url(url);
+}
+
 /// WebView2 follows the display scale itself.
 pub fn set_scale(_ppp: f32) -> bool {
     false

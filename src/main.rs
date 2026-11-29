@@ -363,6 +363,11 @@ fn shortcut_from_ipc(body: &str, token: &str) -> Option<Action> {
     Action::from_ipc(rest)
 }
 
+/// Only web pages go to the default browser: the shell would run anything else (a `file:` .exe).
+fn opens_externally(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
 /// A command from one of our own pages: `l:<token>:<command>`. The served pages carry the
 /// per-launch secret (see `sign_page`), which websites can't read.
 fn local_cmd_from_ipc<'a>(body: &'a str, token: &str) -> Option<&'a str> {
@@ -608,9 +613,10 @@ impl BrowserApp {
         // WebKitGTK shares the `lb` protocol and download handlers across the whole context (a
         // second registration fails), so there only the first webview registers them.
         let register = cfg!(windows) || !self.lb_registered;
-        // WebKitGTK only enables favicons before the context loads anything: the first tab
-        // loads after `on_favicon` has run.
-        let defer_load = !cfg!(windows) && !self.lb_registered;
+        // WebKitGTK: a tab's first page loads once its ad-block rules are in (they compile
+        // asynchronously), and only after `on_favicon` has run (favicons can only be enabled
+        // before the context loads anything).
+        let defer_load = !cfg!(windows);
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(bounds)
             .with_initialization_script(&self.key_script)
@@ -724,7 +730,7 @@ impl BrowserApp {
             platform::set_zoom(&webview, 1.0); // applies the display scale (Linux)
         }
         if defer_load {
-            let _ = webview.load_url(first_load);
+            platform::load_after_blocker(&webview, first_load);
         }
         if !self.ext_loaded {
             self.ext_loaded = true;
@@ -1158,7 +1164,7 @@ impl BrowserApp {
         let items = serde_json::json!([
             { "label": "Reload", "cmd": format!("tab:reload:{id}"), "hint": "Ctrl+R" },
             { "label": "Duplicate", "cmd": format!("tab:dup:{id}") },
-            { "label": "Open in default browser", "cmd": format!("tab:external:{id}"), "disabled": is_internal(&t.url) },
+            { "label": "Open in default browser", "cmd": format!("tab:external:{id}"), "disabled": !opens_externally(&t.url) },
             { "label": if t.pinned { "Unpin" } else { "Pin" }, "cmd": format!("tab:pin:{id}") },
             { "label": if t.muted { "Unmute tab" } else { "Mute tab" }, "cmd": format!("tab:mute:{id}") },
             { "sep": true },
@@ -1205,7 +1211,7 @@ impl BrowserApp {
                 let _ = self.tabs[i].webview.reload();
             }
             "dup" => self.queue_tab(self.tabs[i].url.clone()),
-            "external" => platform::open_external(&self.tabs[i].url),
+            "external" if opens_externally(&self.tabs[i].url) => platform::open_external(&self.tabs[i].url),
             "pin" => {
                 let on = !self.tabs[i].pinned;
                 self.set_pinned(i, on);
@@ -2796,7 +2802,7 @@ impl BrowserApp {
                     ui.label(egui::RichText::new(&t.text).color(pal.text).size(13.5));
                     if let Some(url) = &t.open_url {
                         ui.add_space(6.0);
-                        if ui.link("Open in default browser").clicked() {
+                        if ui.link("Open in default browser").clicked() && opens_externally(url) {
                             platform::open_external(url);
                             out.push(UiReq::DismissToast);
                         }
@@ -3192,6 +3198,17 @@ mod tests {
         assert_ne!(super::new_ipc_token(), super::new_ipc_token());
         assert_eq!(super::new_ipc_token().len(), 32);
     }
+    #[test]
+    fn only_web_pages_open_externally() {
+        // Review M3: "Open in default browser" must never hand a file (an .exe…) to the shell.
+        assert!(super::opens_externally("https://example.com/watch"));
+        assert!(super::opens_externally("http://example.com/"));
+        assert!(!super::opens_externally("file:///C:/Users/me/Downloads/setup.exe"));
+        assert!(!super::opens_externally("lb://localhost/"));
+        assert!(!super::opens_externally("javascript:alert(1)"));
+        assert!(!super::opens_externally("not a url"));
+    }
+
     #[test]
     fn local_commands_need_the_token() {
         // Review C1: on Linux the IPC URI can claim `lb:` for a website's message during a
