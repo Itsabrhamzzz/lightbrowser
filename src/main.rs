@@ -8,6 +8,8 @@ mod store;
 mod suggest;
 mod theme;
 mod url_input;
+#[macro_use]
+mod local;
 mod platform;
 
 use std::path::PathBuf;
@@ -34,13 +36,13 @@ const WIN_BTN_W: f32 = 46.0;
 const WIN_BTN_H: f32 = 36.0;
 /// How close to the window edge the pointer must be to resize (there is no native frame).
 const RESIZE_GRIP: f32 = 6.0;
-const HOME: &str = "http://lb.localhost/";
-const EXT_PAGE: &str = "http://lb.localhost/extensions";
-const EXT_MENU: &str = "http://lb.localhost/ext-menu";
-const HISTORY_PAGE: &str = "http://lb.localhost/history";
-const DOWNLOADS_PAGE: &str = "http://lb.localhost/downloads";
+const HOME: &str = local!("/");
+const EXT_PAGE: &str = local!("/extensions");
+const EXT_MENU: &str = local!("/ext-menu");
+const HISTORY_PAGE: &str = local!("/history");
+const DOWNLOADS_PAGE: &str = local!("/downloads");
 const DOWNLOADS_HTML: &str = include_str!("downloads.html");
-const MENU_PAGE: &str = "http://lb.localhost/menu";
+const MENU_PAGE: &str = local!("/menu");
 const MENU_HTML: &str = include_str!("menu.html");
 const BOOKMARK_HTML: &str = include_str!("bookmark.html");
 const HISTORY_HTML: &str = include_str!("history.html");
@@ -280,7 +282,7 @@ struct BrowserApp {
     panel_loaded: String,
     /// JSON for the menu page (`window.__lbMenu`), re-sent when the page reports `ready`.
     panel_data: Option<String>,
-    /// Visited pages, shared with the `lb.localhost` request handler for the history page.
+    /// Visited pages, shared with the local-page request handler for the history page.
     history: Arc<Mutex<Vec<store::HistoryEntry>>>,
     history_dirty: bool,
     history_saved_at: f64,
@@ -337,12 +339,12 @@ fn tab_mut(tabs: &mut [Tab], id: u64) -> Option<&mut Tab> {
 
 /// Short form shown while the address bar isn't being edited.
 fn display_url(url: &str) -> String {
+    if local::is_local(url) {
+        return String::new(); // our own pages show an empty address bar
+    }
     match url::Url::parse(url) {
         Ok(u) if matches!(u.scheme(), "http" | "https") => {
             let host = u.host_str().unwrap_or("");
-            if host == "lb.localhost" {
-                return String::new();
-            }
             let host = host.strip_prefix("www.").unwrap_or(host);
             let path = u.path().trim_end_matches('/');
             format!("{host}{path}")
@@ -360,7 +362,7 @@ fn host_of(url: &str) -> String {
 }
 
 fn is_internal(url: &str) -> bool {
-    url.starts_with("http://lb.localhost") || url.starts_with("chrome-extension://") || url == "about:blank"
+    local::is_local(url) || url.starts_with("chrome-extension://") || url == "about:blank"
 }
 
 fn json_response(body: String) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
@@ -378,7 +380,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 type History = Arc<Mutex<Vec<store::HistoryEntry>>>;
 
-/// Pages served on http://lb.localhost/: the start page, extensions page, and a tiny JSON API.
+/// Pages served on our local origin (see `local.rs`): the start page, extensions page, and a tiny JSON API.
 fn serve_local(path: &str, history: &History) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
     match path {
         "/api/downloads" => {
@@ -598,13 +600,14 @@ impl BrowserApp {
             .with_ipc_handler(move |req| {
                 let body = req.body();
                 let host = req.uri().host().unwrap_or("");
+                let ours = local::is_local_request(req.uri());
                 if let Some(cmd) = body.strip_prefix("ext:") {
                     // Only our own pages may manage extensions; the Web Store may only request installs.
-                    if host == "lb.localhost" || (host == "chromewebstore.google.com" && cmd.starts_with("install:")) {
+                    if ours || (host == "chromewebstore.google.com" && cmd.starts_with("install:")) {
                         s_ipc(Ev::ExtCmd(cmd.to_string()));
                     }
                 } else if ["set:", "bm:", "hist:", "dl:"].iter().any(|p| body.starts_with(p)) {
-                    if host == "lb.localhost" {
+                    if ours {
                         s_ipc(Ev::LocalCmd(body.clone()));
                     }
                 } else if let Some(a) = shortcut_from_ipc(body, &token) {
@@ -884,7 +887,7 @@ impl BrowserApp {
         }
         self.end_split(self.tabs[i].id);
         let url = self.tabs[i].url.clone();
-        if !url.starts_with("http://lb.localhost") && url != "about:blank" {
+        if !local::is_local(&url) && url != "about:blank" {
             self.closed.push(url);
             if self.closed.len() > 20 {
                 self.closed.remove(0);
@@ -1094,7 +1097,7 @@ impl BrowserApp {
             .append_pair("icon", if existing.is_some_and(|b| b.icon_only) { "1" } else { "0" })
             .append_pair("saved", if existing.is_some() { "1" } else { "0" })
             .finish();
-        let page = format!("http://lb.localhost/bookmark?{query}");
+        let page = format!("{}/bookmark?{query}", local::ORIGIN);
         self.panel_req = Some((PanelKind::Bookmark(page), Anchor::Right(self.star_right)));
     }
 
@@ -1703,7 +1706,7 @@ impl BrowserApp {
                 })
                 .with_ipc_handler(move |req| {
                     let body = req.body();
-                    let ours = req.uri().host() == Some("lb.localhost");
+                    let ours = local::is_local_request(req.uri());
                     if body == "panel:close" {
                         send(Ev::PanelClose);
                     } else if let Some((w, h)) = body.strip_prefix("panel:size:").and_then(|s| s.split_once(':')) {

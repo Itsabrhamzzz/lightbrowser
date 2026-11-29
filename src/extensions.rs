@@ -1,6 +1,6 @@
 //! Browser extension support on top of WebView2's profile extension API.
 //!
-//! Extensions live unpacked in `%LOCALAPPDATA%\LightBrowser\extensions\<folder>`. They are (re)added
+//! Extensions live unpacked in `<data dir>/extensions/<folder>`. They are (re)added
 //! to the WebView2 profile at startup, can be toggled/removed from the extensions page, and can be
 //! installed from the Chrome Web Store (CRX download + unzip).
 
@@ -34,8 +34,7 @@ pub fn is_builtin(id: &str) -> bool {
 }
 
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let d = base.join("LightBrowser").join("extensions");
+    let d = crate::store::dir().join("extensions");
     let _ = std::fs::create_dir_all(&d);
     d
 }

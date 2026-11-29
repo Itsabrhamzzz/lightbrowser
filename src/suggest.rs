@@ -49,7 +49,7 @@ fn match_score(q: &str, title: &str, url: &str) -> Option<f64> {
 }
 
 fn is_web(url: &str) -> bool {
-    (url.starts_with("http://") || url.starts_with("https://")) && !url.starts_with("http://lb.localhost")
+    (url.starts_with("http://") || url.starts_with("https://")) && !crate::local::is_local(url)
 }
 
 /// Suggestions for what's typed in the address bar. The first row is always what Enter would do.
@@ -145,12 +145,12 @@ mod tests {
     #[test]
     fn dedupes_skips_internal_and_caps() {
         let mut hist: Vec<_> = (0..20).map(|i| h(&format!("https://site{i}.com/"), "Site", 1, 0)).collect();
-        hist.push(h("http://lb.localhost/history", "Site history", 9, 0));
+        hist.push(h(&format!("{}/history", crate::local::ORIGIN), "Site history", 9, 0));
         let bms = [Bookmark { title: "Site".into(), url: "https://site0.com/".into(), icon_only: false }];
         let s = suggest("site", &hist, &bms, ENGINE, 0);
         assert_eq!(s.len(), MAX);
         assert_eq!(s.iter().filter(|x| x.url == "https://site0.com/").count(), 1);
-        assert!(!s.iter().any(|x| x.url.starts_with("http://lb.localhost")));
+        assert!(!s.iter().any(|x| crate::local::is_local(&x.url)));
     }
 
     #[test]

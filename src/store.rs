@@ -113,9 +113,22 @@ pub fn set_history_title(h: &mut [HistoryEntry], url: &str, title: &str) -> bool
     }
 }
 
+/// Where LightBrowser keeps its data: `%LOCALAPPDATA%\LightBrowser` on Windows;
+/// `$XDG_DATA_HOME/lightbrowser`, else `~/.local/share/lightbrowser` elsewhere.
+pub fn data_dir_from(windows: bool, localappdata: Option<PathBuf>, xdg_data_home: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    if windows {
+        return localappdata.unwrap_or_else(std::env::temp_dir).join("LightBrowser");
+    }
+    xdg_data_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| home.map(|h| h.join(".local").join("share")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("lightbrowser")
+}
+
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let d = base.join("LightBrowser");
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let d = data_dir_from(cfg!(windows), var("LOCALAPPDATA"), var("XDG_DATA_HOME"), var("HOME"));
     let _ = std::fs::create_dir_all(&d);
     d
 }
@@ -208,6 +221,14 @@ mod tests {
         let s: Settings = load_in(&d, "settings.json");
         assert!(s.restore_session && s.engine == "x");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn data_dir_per_platform() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(data_dir_from(true, p("C:/U/AppData/Local"), None, None), PathBuf::from("C:/U/AppData/Local/LightBrowser"));
+        assert_eq!(data_dir_from(false, None, p("/x/data"), p("/home/a")), PathBuf::from("/x/data/lightbrowser"));
+        assert_eq!(data_dir_from(false, None, None, p("/home/a")), PathBuf::from("/home/a/.local/share/lightbrowser"));
     }
 
     #[test]
